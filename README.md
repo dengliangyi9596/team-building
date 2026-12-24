@@ -1,6 +1,6 @@
 # 一起玩 · 团建小游戏
 
-Vue 3 + Express + Socket.IO + SQLite 的轻量单体。三个游戏、四场独立评奖：欢乐答题 → 60 秒摇一摇 → 幸运翻牌第一局 → 幸运翻牌第二局。适用于一次性小型活动。
+Vue 3 + Express + Socket.IO + TiDB 的轻量单体。三个游戏、四场独立评奖：欢乐答题 → 60 秒摇一摇 → 幸运翻牌第一局 → 幸运翻牌第二局。适用于一次性小型活动。
 
 欢乐答题现采用「看图猜名 · 首位答对自动切题」：所有人同时在手机输入名称，不设倒计时。每题首位有效参赛者答对得 10 分，随即自动显示下一题；答错可继续提交，无人答对时由持有控场权的管理员／主持人手动切题。最后一题结束后自动结算，奖品仍需人工确认发放。新活动默认带 8 道水果／物品图片示例；旧活动在“规则与题库”保存看图题配置后，新准备的比赛使用新规则，不会改写已经准备或结束的比赛。
 
@@ -8,21 +8,29 @@ Vue 3 + Express + Socket.IO + SQLite 的轻量单体。三个游戏、四场独�
 
 另提供已确认的「打工人快乐局」十题可选包：6 道职场热词、2 道电影、1 道品牌、1 道成语。在“规则与题库”点击“预览打工人题库 · 10 题”，可以逐题看图并切换答案显示；确认载入后仍需审核、手动保存才生效，不自动覆盖活动或历史比赛。电影题采用原创场景线索图而非剧照，素材来源与使用边界见 [QUIZ-PACK.md](QUIZ-PACK.md)。
 
+界面配色、布局与无障碍设计依据见 [DESIGN-REFRESH.md](DESIGN-REFRESH.md)。
+
 每题可上传 JPG、PNG、WebP，浏览器自动缩小到最长边 1600px 并转为 JPEG；单张上传最多 2MB，原文件最多 12MB。第一行填写标准答案，其他行填写可接受别名（合计最多 10 行、每行最多 80 字符）。匹配忽略空格、全半角、英文大小写，不做模糊判题；错别字与其他称谓需预先列为别名。
 
-题图上传后仍须保存配置。自上传题图随活动保存在 SQLite 中，每个活动最多 128 张、32MB；历史题图保留以支持旧比赛查看，JSON 原始记录导出不包含图片二进制，完整迁移请使用数据库备份。
+题图上传后仍须保存配置。自上传题图随活动保存在 TiDB 的 `LONGBLOB` 字段中，每个活动最多 128 张、32MB；历史题图保留以支持旧比赛查看，JSON 原始记录导出不包含图片二进制，完整迁移和备份按 TiDB 备份流程执行。
 
-已有可运行源码、四入口、数据库自动迁移、工号凭证、实时控场、计分与颁奖、导出、容器配置及自动化测试。**尚未完成真实手机体感、真实场地网络和生产容器验收，不能直接把演练结果当作上线验收。**
+已有可运行源码、四入口、版本化 TiDB 迁移、工号凭证、实时控场、计分与颁奖、导出、容器配置及自动化测试。**尚未完成真实手机体感、真实场地网络和生产容器验收，不能直接把演练结果当作上线验收。**
 
 ## 本地启动
 
-需要 Node.js 22.12+（当前在 22.22.1 验证）和 npm；不需要另外安装数据库。
+需要 Node.js 22.12+（当前在 22.22.1 验证）、npm，以及可连接的 TiDB。数据库通过环境变量注入账号，不需要把密码写入源码：
 
-1. 执行 `npm ci`。
-2. 在项目根目录根据 `.env.example` 建立 `.env`。本机测试保持 `PUBLIC_ORIGIN=http://localhost:3000`、`COOKIE_SECURE=false`、`HOST=127.0.0.1`。
-3. 在 `.env` 设置至少 11 个字符的 `ADMIN_PASSWORD`。可另设不同的 `HOST_PASSWORD` 创建权限受限的主持人账号。没有默认密码。
-4. 执行 `npm run init`，创建账号及一个独立的演练活动，终端打印参与链接。再次执行不会覆盖已有密码或清除数据。
-5. 执行 `npm run dev`，打开管理入口 `http://localhost:3000/admin`。使用刚刚设置的账号登录。
+```dotenv
+DATABASE_URL=mysql://team_games_app:URL编码后的密码@127.0.0.1:4000/team_games?ssl=false
+```
+
+也可分别注入 `DB_HOST`、`DB_PORT`、`DB_USER`、`DB_PASSWORD`、`DB_NAME`。生产或内网 TLS 场景设置 `DB_TLS=true` 和可选的 `DB_TLS_CA`。非空 `DB_*` 字段覆盖 `DATABASE_URL` 中的对应值。
+
+1. 在 TiDB 创建空数据库 `team_games`，执行 `npm ci`。
+2. 在项目根目录按 `.env.example` 配置数据库、`PUBLIC_ORIGIN=http://localhost:3000`、`COOKIE_SECURE=false`、`HOST=127.0.0.1`。
+3. 设置至少 11 个字符的 `ADMIN_PASSWORD`；需要主持人账号时另设 `HOST_PASSWORD`。没有默认密码。
+4. 执行 `npm run migrate`；然后执行 `npm run init` 创建账号和独立演练活动。重复初始化不会覆盖已有密码或清除数据。
+5. 执行 `npm run dev`，打开 `http://localhost:3000/admin`。
 
 演练工号为 `0001`—`0030`，必须保留前面的 `0`。可在“参赛人员”中导入更多演练工号。扫码链接的来源由 `PUBLIC_ORIGIN` 决定。
 
@@ -98,38 +106,41 @@ timeout -k 15s 125m node --import tsx tools/https-rehearsal.ts /绝对路径/clo
 
 需要自行提供官方 `cloudflared` 可执行文件。也可以将最后一个参数换成 `localhost.run`，使用系统 `/usr/bin/ssh`（无需下载客户端）；该模式校验服务商公布的 SSH 主机密钥，不读取个人 SSH 配置、不使用个人密钥或转发认证代理。主机密钥变更时须先独立核对再更新，不能关闭校验。
 
-脚本将最新前端构建到系统临时目录，只监听独立的本机回环端口，为该临时构建的 JS/CSS 提供 gzip 压缩，并创建内存数据库、随机临时管理员密码、虚拟工号 `0001`—`0030` 和已准备的 5 秒摇动体验。终端打印手机入口及权限为 `0600` 的 `connection.json` 路径，其中含管理员入口、密码、进程号和到期时间。原有账号和参赛凭证不适用于这个独立入口。
+脚本将最新前端构建到系统临时目录，只监听独立的本机回环端口，为该临时构建的 JS/CSS 提供 gzip 压缩，并在当前配置的 TiDB 中创建随机命名的隔离测试库、随机临时管理员密码、虚拟工号 `0001`—`0030` 和已准备的 5 秒摇动体验。退出时会删除该临时库。终端打印手机入口及权限为 `0600` 的 `connection.json` 路径。原有账号和参赛凭证不适用于这个独立入口。
 
-默认两小时自动关闭，可用 `HTTPS_TEST_MINUTES=1…120` 缩短；请保留外层 `timeout` 作为进程外时限。按 `Ctrl+C` 或执行终端打印的精确停止命令会关闭隧道及测试服务，内存成绩随之丢弃。免费服务可能更早断线或轮换域名；检测到域名轮换时脚本会退出，须重新启动，不自动重连。临时目录保留静态资源和已失效的临时连接信息。电脑必须保持运行且不休眠；临时公网链路的速度不代表正式部署。正式部署仍使用本节之后的部署流程，不依赖此脚本或临时域名。
+默认两小时自动关闭，可用 `HTTPS_TEST_MINUTES=1…120` 缩短；请保留外层 `timeout` 作为进程外时限。按 `Ctrl+C` 或执行终端打印的精确停止命令会关闭隧道、测试服务和临时 TiDB 库。免费服务可能更早断线或轮换域名；检测到域名轮换时脚本会退出，不自动重连。
 
 正式活动须在“规则与题库”中审核内容；正式摇一摇另需勾选已完成真机参数验收。勾选只是组织者确认，不代表程序已自动验证真实设备。
 
 ## 测试
 
 ```sh
+npm run migrate
 npm test
 npm run typecheck
 npm run build
 npm run test:load
 ```
 
-联机测试启动临时本地服务器，结束自动关闭；不读写 `data/`。负载测试默认 60 个真实 Socket 客户端、内存数据库、模拟时钟和动作，仅衡量本机联机路径，不证明公网、磁盘持久写入或传感器容量。可通过 `TEST_PLAYERS=100 npm run test:load` 调整（1—200）。
+数据库与集成测试需要可访问的 TiDB，并会根据 `DB_*` 或 `DATABASE_URL` 创建、清理随机命名的测试库。联机测试启动临时本地服务器，结束自动关闭；不读写 `data/` 下的现有数据。负载测试默认 60 个真实 Socket 客户端、隔离 TiDB 测试库、模拟时钟和动作，仅衡量当前环境联机路径，不证明公网或传感器容量。可通过 `TEST_PLAYERS=100 npm run test:load` 调整（1—200）。
 
 执行自动化命令时建议设置外部超时。不要在正式比赛中运行压测或将真实员工名单用作测试样本。
 
 ## 单服务器部署
 
-交给运维首次部署时先看 [简明部署说明](DEPLOYMENT-QUICKSTART.md)。已有数据迁移、备份恢复和升级回退见 [完整部署手册](DEPLOYMENT.md)。当前使用 SQLite，不需要单独部署 MySQL、PostgreSQL 或 Redis。
+交给运维首次部署时先看 [简明部署说明](DEPLOYMENT-QUICKSTART.md)。数据库结构升级、备份恢复和版本回退见 [完整部署手册](DEPLOYMENT.md)。当前使用外部 TiDB，部署平台通过环境变量注入数据库账号；不支持多应用实例共享实时连接状态。
 
 运维已有 Nginx，直接复用它管理域名、HTTPS 证书和反向代理，不再部署 Caddy。默认按 Nginx 与应用位于同一宿主机配置：应用仅映射 `127.0.0.1:3000`，公网 80/443 继续由现有 Nginx 使用。需要 Docker Engine 与 Compose v2。
 
-1. 可以沿用本地 `.env`，在服务器副本中将 `PUBLIC_ORIGIN` 改为 `https://实际访问域名`，不带路径或末尾 `/`；账号密码可以沿用，不再配置额外的域名变量。限制 `.env` 的本机读取权限，不提交真实密码。
+1. 通过平台 Secret/环境变量注入 TiDB 连接；本地 `.env` 只用于本机。限制文件读取权限，不提交真实密码。
 2. 域名解析至现有 Nginx，准备有效证书；参考 [Nginx 配置示例](deploy/nginx.conf.example) 为本项目新增站点，不覆盖其他业务。
 3. 校验配置并构建带版本号的应用镜像：
 
 ```sh
 docker compose config --quiet
 docker compose build app
+docker compose run --rm --no-deps app node dist/server/cli.js migrate
+docker compose run --rm --no-deps app node dist/server/cli.js check
 docker compose run --rm --no-deps app node dist/server/cli.js init
 docker compose up -d --wait --wait-timeout 120
 docker compose ps
@@ -138,37 +149,20 @@ docker compose ps
 4. 由运维完成 Nginx 站点配置，`nginx -t` 通过后按现有发布流程平滑加载，再检查 HTTPS 和 Socket.IO 实时连接。默认上游为 `http://127.0.0.1:3000`；若该端口被占用，在 `.env` 设置其他 `APP_PORT`，并同步修改 Nginx 上游端口。
 5. 打开 `https://你的域名/admin`，新建**正式活动**、导入正式名单、审核题库，再做全链路彩排。初始化创建的演练活动不能直接代替正式活动。
 
-`compose.yaml` 仅管理一个 `app` 服务和 `game-data`、`game-backups` 两个数据卷，不接管现有 Nginx。镜像版本通过 `IMAGE_TAG` 区分；依赖锁在 `package-lock.json`，建库版本在 `migrations` 表中。Nginx 在容器中或另一台服务器时，不能直接使用此回环上游，网络接入需由运维调整，不能把应用端口直接开放到公网。
+`compose.yaml` 仅管理一个 `app` 服务，不保存数据库卷，不接管现有 Nginx。镜像版本通过 `IMAGE_TAG` 区分；依赖锁在 `package-lock.json`，表结构版本在 TiDB 的 `migrations` 表中。
 
-Docker 守护进程在本次开发环境未运行，也没有可用的 Nginx 可执行文件，因此容器实际构建、启动、卷权限及 Nginx 配置加载、证书与代理链路需要在目标服务器验证；目前不能声称部署已验收。
+容器实际构建、启动及 Nginx 配置加载、证书与代理链路需要在目标服务器验证；本机构建和回归通过不能替代生产环境验收。
 
 ### 备份、升级与恢复
 
-本机执行在线一致性备份（目标不得已存在）：
+使用 TiDB 平台的 BR、TiDB Cloud 备份/PITR 或 Dumpling 完成备份，详见 [完整部署手册](DEPLOYMENT.md)。活动和发布前必须完成可恢复备份并异机保存。
 
-```sh
-npm run backup -- /绝对路径/活动备份.sqlite
-```
-
-生产容器：
-
-```sh
-docker compose exec app node dist/server/cli.js backup /app/backups/活动前备份.sqlite
-docker compose cp app:/app/backups/活动前备份.sqlite ./活动前备份.sqlite
-```
-
-备份包含工号、成绩及凭证摘要等敏感数据，应限制访问；不能只复制正在写入的 `.sqlite` 主文件而忽略 WAL。
-
-升级前完成备份，修改 `IMAGE_TAG` 后重新构建并 `docker compose up -d`。**不要在进行中的比赛升级或重启**。保留旧镜像和对应备份，避免对新库盲目运行旧版本。
-
-恢复须停服，先为当前数据目录／数据卷另做可恢复的归档，再将选定一致性备份恢复至一个新的空数据目录或新卷，调整 `DATABASE_PATH` 或卷映射后启动。不要把旧备份与现存的 `-wal`／`-shm` 文件混放，也不要在应用运行时覆盖数据库。恢复后核对人数、凭证领取状态、比赛与领奖记录，再开放加入。
-
-停服使用 `docker compose down`；**不要加 `-v`**，该选项会删除命名数据卷。活动结束按组织者确定的保留周期导出、备份及清理个人数据，系统不擅自定时删除。
+升级前迁移表结构、校验后修改 `IMAGE_TAG` 重新发布；不要在比赛进行中升级。全新环境先执行 `npm run migrate` 和 `npm run db:check`，再初始化账号与演练活动。
 
 ## 目录
 
 ```text
-src/server/   HTTP、鉴权、SQLite、状态机、计分、CLI
+src/server/   HTTP、鉴权、TiDB、状态机、计分、CLI
 src/shared/   共用类型与固定奖池规则
 web/          Vue 四入口、体感检测及统一请求反馈
 tests/        状态机与真实 HTTP/Socket 回归

@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { createApplication } from './app.js';
+import { databaseConfigFromEnv } from './config.js';
 
 if (existsSync('.env')) process.loadEnvFile('.env');
 const port = Number(process.env.PORT ?? 3000);
@@ -9,7 +10,7 @@ if (process.env.NODE_ENV === 'production' && (!publicOrigin.startsWith('https://
   throw new Error('Production requires PUBLIC_ORIGIN=https://... and COOKIE_SECURE=true');
 }
 const application = await createApplication({
-  databasePath: process.env.DATABASE_PATH ?? './data/games.sqlite',
+  database: databaseConfigFromEnv(),
   publicOrigin, cookieSecure, trustProxy: process.env.TRUST_PROXY === 'true',
   dev: process.argv.includes('--dev'),
 });

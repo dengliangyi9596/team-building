@@ -12,9 +12,16 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       HOST_USERNAME: ${HOST_USERNAME:-host}
       HOST_PASSWORD: ${HOST_PASSWORD:-}
-    volumes:
-      - game-data:/app/data
-      - game-backups:/app/backups
+      DATABASE_URL: ${DATABASE_URL:-}
+      DB_HOST: ${DB_HOST:-}
+      DB_PORT: ${DB_PORT:-}
+      DB_USER: ${DB_USER:-}
+      DB_PASSWORD: ${DB_PASSWORD:-}
+      DB_NAME: ${DB_NAME:-}
+      DB_CONNECTION_LIMIT: ${DB_CONNECTION_LIMIT:-}
+      DB_CONNECT_TIMEOUT_MS: ${DB_CONNECT_TIMEOUT_MS:-}
+      DB_TLS: ${DB_TLS:-}
+      DB_TLS_CA: ${DB_TLS_CA:-}
     # Existing host Nginx proxies to this loopback-only port.
     ports:
       - "127.0.0.1:${APP_PORT:-3000}:3000"
@@ -29,6 +36,3 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-volumes:
-  game-data:
-  game-backups:

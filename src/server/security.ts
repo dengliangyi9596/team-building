@@ -29,19 +29,19 @@ export function cookieHash(req: Pick<Request, 'headers'>, name: string) {
 export const playerCookie = (id: string) => `tg_player_${id}`;
 export const screenCookie = (id: string) => `tg_screen_${id}`;
 export interface Staff { id: string; username: string; role: 'admin' | 'host'; hash: string }
-export function staffSession(store: Store, req: Pick<Request, 'headers'>, now = Date.now()): Staff | undefined {
+export async function staffSession(store: Store, req: Pick<Request, 'headers'>, now = Date.now()): Promise<Staff | undefined> {
   const hash = cookieHash(req, 'tg_staff');
-  const staff = store.get<Staff>(`SELECT s.id,s.username,s.role FROM staff_sessions x
+  const staff = await store.get<Staff>(`SELECT s.id,s.username,s.role FROM staff_sessions x
     JOIN staff s ON s.id=x.staff_id WHERE x.hash=? AND x.expires>?`, hash, now);
   return staff ? { ...staff, hash } : undefined;
 }
-export function requireStaff(store: Store, req: Request, admin = false): Staff {
-  const staff = staffSession(store, req);
+export async function requireStaff(store: Store, req: Request, admin = false): Promise<Staff> {
+  const staff = await staffSession(store, req);
   check(staff, '请先登录管理账号', 401);
   check(!admin || staff.role === 'admin', '只有管理员可以执行此操作', 403);
   return staff;
 }
-export function playerSession(store: Store, activityId: string, hash: string, now = Date.now(), readOnly = false) {
+export async function playerSession(store: Store, activityId: string, hash: string, now = Date.now(), readOnly = false) {
   return store.get(`SELECT p.*,s.hash,s.expires FROM player_sessions s
     JOIN participants p ON p.id=s.participant_id JOIN activities a ON a.id=p.activity_id
     WHERE s.hash=? AND p.activity_id=? AND s.revoked=0 AND s.version=p.version

@@ -1,96 +1,78 @@
-# 团建游戏 · 简明部署说明
+# 团建游戏 · TiDB 快速部署
 
-适用：**全新数据库、单台 Linux 服务器，复用同宿主机现有 Nginx**。只启动一个应用容器，SQLite 自动建库建表，不用安装 MySQL、PostgreSQL、Redis 或 Caddy。
+适用于全新 TiDB 数据库和单个应用实例。应用通过环境变量注入数据库账号；数据库由现有 TiDB 平台提供，不在本仓库 Compose 中启动。
 
-如果要保留本地已有活动、题库和名单，先按 [完整手册](DEPLOYMENT.md) 迁移数据库，不要直接按全新环境初始化。Nginx 在容器或另一台机器上时，也需先按完整手册调整网络。
+## 1. 准备环境
 
-## 1. 上传项目
+- TiDB 中创建独立数据库 `team_games`，字符集 `utf8mb4`，排序规则 `utf8mb4_bin`。
+- 为应用创建账号并授予该库 `SELECT, INSERT, UPDATE, DELETE`。
+- 为迁移创建单独账号或使用发布账号授予该库 DDL 权限。
+- 确保应用主机可访问 TiDB 的 MySQL 协议端口，生产连接启用 TLS。
+- 应用主机安装 Docker Engine、Compose v2，并继续复用现有 Nginx 提供 HTTPS。
 
-服务器需安装 Docker Engine、支持 `up --wait` 的 Compose v2 和 GNU `timeout`，并能访问镜像仓库、Debian 软件源和 npm 源。
+## 2. 注入环境变量
 
-将源码放到 `/srv/team-games`，保留 `Dockerfile`、`compose.yaml`、`package*.json`、TypeScript/Vite 配置、`src/`、`web/` 和 `deploy/` 等项目文件。不要上传本机的 `node_modules/`、`dist/`、`data/` 和 `test-results/`。
+推荐使用平台注入连接串：
 
-本地 `.env` 通过安全渠道单独复制到服务器，不提交仓库或公开分享。
+```dotenv
+DATABASE_URL=mysql://team_games_app:URL编码后的密码@tidb.example.com:4000/team_games?ssl=true&connection_limit=10&connect_timeout=5000
+```
 
-## 2. 修改服务器上的 `.env`
+也可以注入离散字段：
 
-账号密码可以沿用，仅将对外地址改成正式 HTTPS 地址：
+```dotenv
+DB_HOST=tidb.example.com
+DB_PORT=4000
+DB_USER=team_games_app
+DB_PASSWORD=替换为应用密码
+DB_NAME=team_games
+DB_TLS=true
+DB_CONNECTION_LIMIT=10
+DB_CONNECT_TIMEOUT_MS=5000
+```
+
+同时设置时，非空 `DB_*` 字段覆盖连接串。密码不得写入仓库、日志或部署说明。
+
+其他配置：
 
 ```dotenv
 PUBLIC_ORIGIN=https://games.example.com
 IMAGE_TAG=release-001
 APP_PORT=3000
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=至少11字符的初始化密码
 ```
 
-- 替换示例域名，不带路径或末尾 `/`，不需要 `DOMAIN`。
-- 保留已有 `ADMIN_USERNAME`、`ADMIN_PASSWORD`；需要主持人时保留对应配置，密码至少 11 个字符。
-- `APP_PORT` 默认 `3000`；如已被占用，换一个空闲端口，并同步修改 Nginx 上游。
-- Compose 已设置生产 HTTPS Cookie 和代理信任，不用修改本地配置中的对应开关。
+## 3. 迁移、初始化、启动
 
 ```sh
 cd /srv/team-games
 chmod 600 .env
-```
-
-## 3. 构建、初始化、启动
-
-**逐条执行，任一步失败都先停止排查，不要继续下一步或直接重复启动。**
-
-```sh
-cd /srv/team-games
 timeout -k 5s 20s docker compose config --quiet
 timeout -k 15s 15m docker compose build app
-timeout -k 10s 90s docker compose run --name team-games-init-release-001 --rm --no-deps app node dist/server/cli.js init
+timeout -k 10s 90s docker compose run --rm --no-deps app node dist/server/cli.js migrate
+timeout -k 10s 90s docker compose run --rm --no-deps app node dist/server/cli.js check
+timeout -k 10s 90s docker compose run --rm --no-deps app node dist/server/cli.js init
 timeout -k 10s 180s docker compose up -d --wait --wait-timeout 120
 docker compose ps
 ```
 
-预期 `app` 显示运行且健康。初始化会创建管理员和独立演练活动，演练工号为 `0001`—`0030`。重新初始化不会清空数据，也不会修改已有账号密码。
+`migrate` 只允许发布任务执行；`init` 创建管理员和独立演练活动，重复执行不会覆盖已有密码。`/api/health` 会检查 TiDB 连接。
 
-应用只绑定 `127.0.0.1:3000`，不占用 Nginx 的 80/443。数据库自动保存在 Docker 命名卷中，不能靠复制 `.env` 迁移已有业务数据。
+## 4. Nginx 与验收
 
-如果命令超时，先检查 `docker compose ps -a`；初始化还需检查 `docker ps -a --filter name=team-games-init-release-001`。超时不代表容器已退出，确认对应任务已结束后才能重试，详见完整手册。
-
-## 4. 接入已有 Nginx
-
-参考 [Nginx 配置示例](deploy/nginx.conf.example)，为本项目新增或合并站点：
-
-- 域名与 `PUBLIC_ORIGIN` 对应，证书和私钥换成运维已有文件。
-- 默认上游为 `http://127.0.0.1:3000`；修改过 `APP_PORT` 时，两处 `proxy_pass` 都要同步改。
-- 保留示例中的 Socket.IO / WebSocket、上传限制、超时和传感器策略。
-- `map` 放在 `http` 上下文；不要覆盖全局 `nginx.conf` 或其他业务站点。
-
-先检查配置：
+按 [Nginx 示例](deploy/nginx.conf.example) 配置域名和 WebSocket 代理，检查后按运维流程加载。验收：
 
 ```sh
-sudo timeout -k 5s 20s nginx -t
+curl --fail --show-error --silent --connect-timeout 5 --max-time 10 \
+  https://games.example.com/api/health
 ```
 
-**只有检查成功后**，按运维现有流程平滑加载；直接运行宿主机 Nginx 时可用：
+随后验证管理员登录、工号入场、主持人控场、实时答题、大屏同步和重启中断行为。
 
-```sh
-sudo timeout -k 5s 20s nginx -s reload
-```
+## 5. 注意事项
 
-HTTPS 证书续期沿用运维现有流程。
-
-## 5. 验收
-
-替换成实际域名后执行，不要跳过证书校验：
-
-```sh
-curl --fail --show-error --silent --connect-timeout 5 --max-time 10 https://games.example.com/api/health
-```
-
-应返回 `{"ok":true,"service":"team-games"}`。
-
-然后打开 `https://games.example.com/admin`，使用 `.env` 中的账号登录。先用演练活动验证手机入场、主持人、大屏实时同步及真机摇一摇，再由业务方新建正式活动、导入名单并审核题库。
-
-## 部署后注意
-
-- 日志：`docker compose logs --tail=100 app`。
-- 只运行一个应用实例；比赛中不要升级、重启，重启会中断进行中的轮次。
-- **不要执行 `docker compose down -v` 或删除数据卷。**
-- 活动和升级前必须制作一致性备份并异机保存；不能直接复制正在写入的 SQLite 主文件。备份、迁移、恢复及升级步骤见 [完整手册](DEPLOYMENT.md)。
-
-本文命令已做配置和语法检查；容器实际启动、Nginx 配置加载、证书及现场手机网络仍须运维和组织者在目标环境验收。
+- 只运行一个应用实例；TiDB 不替代 Socket.IO 跨实例广播。
+- 活动和升级前使用 BR、TiDB Cloud 备份/PITR 或 Dumpling 完成可恢复备份，并异机保存。
+- 活动进行中不要升级或重启。
+- 全新部署先执行 `migrate` 与 `check`，再执行 `init`；不要跳过结构版本检查直接启动应用。

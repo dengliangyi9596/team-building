@@ -1,115 +1,143 @@
-import Database from 'better-sqlite3';
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import mysql, { type Pool, type PoolConnection, type ResultSetHeader, type RowDataPacket, type SslOptions } from 'mysql2/promise';
+
+export interface DatabaseConfig {
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  database: string;
+  connectionLimit: number;
+  connectTimeout: number;
+  ssl?: SslOptions;
+}
+
+interface TransactionContext {
+  connection: PoolConnection;
+  afterCommit: (() => void)[];
+}
+
+const retryableCodes = new Set(['ER_LOCK_DEADLOCK', 'ER_LOCK_WAIT_TIMEOUT', 'TIDB_WRITE_CONFLICT']);
+const retryableErrnos = new Set([1205, 1213, 9007]);
+const wait = (milliseconds: number) => new Promise(resolve => setTimeout(resolve, milliseconds));
+
+function isRetryable(error: unknown) {
+  if (!error || typeof error !== 'object') return false;
+  const code = 'code' in error ? String(error.code) : '';
+  const errno = 'errno' in error ? Number(error.errno) : 0;
+  return retryableCodes.has(code) || retryableErrnos.has(errno);
+}
 
 export class Store {
-  readonly db: Database.Database;
-  constructor(path: string) {
-    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
-    this.db = new Database(path);
-    this.db.pragma('journal_mode = WAL');
-    this.db.pragma('foreign_keys = ON');
-    this.db.pragma('busy_timeout = 5000');
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS staff(
-        id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
-        role TEXT NOT NULL CHECK(role IN ('admin','host'))
-      );
-      CREATE TABLE IF NOT EXISTS staff_sessions(
-        hash TEXT PRIMARY KEY, staff_id TEXT NOT NULL REFERENCES staff(id), expires INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS activities(
-        id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL, theme TEXT NOT NULL,
-        rehearsal INTEGER NOT NULL, join_open INTEGER NOT NULL DEFAULT 1, active INTEGER NOT NULL DEFAULT 1,
-        ended INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, current_match TEXT,
-        config TEXT NOT NULL, screen_hash TEXT, created_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS participants(
-        id TEXT PRIMARY KEY, activity_id TEXT NOT NULL REFERENCES activities(id),
-        employee_no TEXT NOT NULL, employee_name TEXT NOT NULL DEFAULT '',
-        nickname TEXT NOT NULL, avatar INTEGER NOT NULL DEFAULT 0, short_id TEXT NOT NULL,
-        issued INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0,
-        admitted_at INTEGER, UNIQUE(activity_id,employee_no), UNIQUE(activity_id,short_id)
-      );
-      CREATE TABLE IF NOT EXISTS player_sessions(
-        hash TEXT PRIMARY KEY, participant_id TEXT NOT NULL REFERENCES participants(id),
-        version INTEGER NOT NULL, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
-      );
-      CREATE TABLE IF NOT EXISTS screen_sessions(
-        hash TEXT PRIMARY KEY, activity_id TEXT NOT NULL REFERENCES activities(id), expires INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS matches(
-        id TEXT PRIMARY KEY, activity_id TEXT NOT NULL REFERENCES activities(id),
-        kind TEXT NOT NULL, slot INTEGER, practice INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'ready',
-        roster TEXT, config TEXT NOT NULL, result TEXT, created_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS rounds(
-        id TEXT PRIMARY KEY, match_id TEXT NOT NULL REFERENCES matches(id), ordinal INTEGER NOT NULL,
-        status TEXT NOT NULL DEFAULT 'ready', payload TEXT NOT NULL, opened_at INTEGER, deadline INTEGER,
-        UNIQUE(match_id,ordinal)
-      );
-      CREATE TABLE IF NOT EXISTS card_decks(
-        match_id TEXT PRIMARY KEY REFERENCES matches(id), deck TEXT NOT NULL,
-        selections TEXT NOT NULL DEFAULT '[]'
-      );
-      CREATE TABLE IF NOT EXISTS readiness(
-        activity_id TEXT NOT NULL REFERENCES activities(id), participant_id TEXT NOT NULL REFERENCES participants(id),
-        ready INTEGER NOT NULL, mode TEXT NOT NULL, rtt REAL NOT NULL, updated_at INTEGER NOT NULL,
-        PRIMARY KEY(activity_id,participant_id)
-      );
-      CREATE TABLE IF NOT EXISTS counters(name TEXT PRIMARY KEY,value INTEGER NOT NULL);
-      INSERT OR IGNORE INTO counters VALUES('receive_seq',0);
-      CREATE TABLE IF NOT EXISTS answers(
-        round_id TEXT NOT NULL REFERENCES rounds(id), participant_id TEXT NOT NULL REFERENCES participants(id),
-        choice INTEGER NOT NULL, received_at INTEGER NOT NULL, seq INTEGER NOT NULL,
-        PRIMARY KEY(round_id,participant_id)
-      );
-      CREATE TABLE IF NOT EXISTS text_answers(
-        round_id TEXT NOT NULL REFERENCES rounds(id), participant_id TEXT NOT NULL REFERENCES participants(id),
-        answer TEXT NOT NULL, normalized TEXT NOT NULL, received_at INTEGER NOT NULL, seq INTEGER NOT NULL,
-        PRIMARY KEY(round_id,participant_id)
-      );
-      CREATE TABLE IF NOT EXISTS quiz_images(
-        id TEXT PRIMARY KEY, activity_id TEXT NOT NULL REFERENCES activities(id),
-        mime TEXT NOT NULL, bytes BLOB NOT NULL, created_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS shake_actions(
-        round_id TEXT NOT NULL REFERENCES rounds(id), participant_id TEXT NOT NULL REFERENCES participants(id),
-        action_index INTEGER NOT NULL, relative_ms INTEGER NOT NULL, seq INTEGER NOT NULL, received_at INTEGER NOT NULL,
-        PRIMARY KEY(round_id,participant_id,action_index)
-      );
-      CREATE TABLE IF NOT EXISTS operations(
-        scope TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL, response TEXT NOT NULL,
-        PRIMARY KEY(scope,request_id)
-      );
-      CREATE TABLE IF NOT EXISTS prizes(
-        id TEXT PRIMARY KEY, activity_id TEXT NOT NULL REFERENCES activities(id),
-        participant_id TEXT NOT NULL REFERENCES participants(id), match_id TEXT REFERENCES matches(id),
-        tier INTEGER NOT NULL CHECK(tier BETWEEN 1 AND 4), claimed_at INTEGER,
-        UNIQUE(activity_id,participant_id)
-      );
-      CREATE TABLE IF NOT EXISTS audit(
-        id INTEGER PRIMARY KEY AUTOINCREMENT, activity_id TEXT, actor TEXT NOT NULL,
-        action TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS host_locks(
-        activity_id TEXT PRIMARY KEY REFERENCES activities(id), session_hash TEXT NOT NULL,
-        page_id TEXT NOT NULL, owner TEXT NOT NULL, expires INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_participants_activity ON participants(activity_id);
-      CREATE INDEX IF NOT EXISTS idx_matches_activity ON matches(activity_id);
-      CREATE INDEX IF NOT EXISTS idx_shakes_round ON shake_actions(round_id,participant_id);
-      INSERT OR IGNORE INTO migrations VALUES(1, CAST(strftime('%s','now') AS INTEGER)*1000);
-      INSERT OR IGNORE INTO migrations VALUES(2, CAST(strftime('%s','now') AS INTEGER)*1000);
-    `);
+  private readonly pool: Pool;
+  private readonly transactionContext = new AsyncLocalStorage<TransactionContext>();
+  // The app is intentionally single-instance for now. A process-local counter avoids
+  // TiDB's single-row update hotspot; active rounds are interrupted on process restart.
+  private receiveSequence = 0;
+
+  constructor(readonly config: DatabaseConfig) {
+    this.pool = mysql.createPool({
+      host: config.host,
+      port: config.port,
+      user: config.user,
+      password: config.password,
+      database: config.database,
+      connectionLimit: config.connectionLimit,
+      connectTimeout: config.connectTimeout,
+      waitForConnections: true,
+      queueLimit: 0,
+      charset: 'utf8mb4',
+      timezone: 'Z',
+      supportBigNumbers: true,
+      bigNumberStrings: false,
+      multipleStatements: false,
+      ssl: config.ssl,
+    });
   }
-  get<T = any>(sql: string, ...args: any[]): T | undefined { return this.db.prepare(sql).get(...args) as T | undefined; }
-  all<T = any>(sql: string, ...args: any[]): T[] { return this.db.prepare(sql).all(...args) as T[]; }
-  run(sql: string, ...args: any[]) { return this.db.prepare(sql).run(...args); }
-  transaction<T>(fn: () => T): T { return this.db.transaction(fn).immediate(); }
+
+  private executor(): Pool | PoolConnection {
+    return this.transactionContext.getStore()?.connection ?? this.pool;
+  }
+
+  async get<T = any>(sql: string, ...args: any[]): Promise<T | undefined> {
+    const [rows] = await this.executor().query<RowDataPacket[]>(sql, args);
+    return rows[0] as T | undefined;
+  }
+
+  async all<T = any>(sql: string, ...args: any[]): Promise<T[]> {
+    const [rows] = await this.executor().query<RowDataPacket[]>(sql, args);
+    return rows as T[];
+  }
+
+  async run(sql: string, ...args: any[]) {
+    const [result] = await this.executor().query<ResultSetHeader>(sql, args);
+    return result;
+  }
+
+  afterCommit(sideEffect: () => void) {
+    const context = this.transactionContext.getStore();
+    if (context) context.afterCommit.push(sideEffect);
+    else sideEffect();
+  }
+
+  async transaction<T>(operation: () => Promise<T>): Promise<T> {
+    // Nested transactions reuse the outer transaction connection and commit point.
+    if (this.transactionContext.getStore()) return operation();
+
+    for (let attempt = 0; ; attempt++) {
+      const connection = await this.pool.getConnection();
+      try {
+        // TiDB pessimistic transactions with READ COMMITTED make each consistent read
+        // observe the latest committed rows after a row lock has been acquired.
+        await connection.query("SET SESSION transaction_isolation='READ-COMMITTED'");
+        await connection.beginTransaction();
+        const context: TransactionContext = { connection, afterCommit: [] };
+        const result = await this.transactionContext.run(context, operation);
+        await connection.commit();
+        connection.release();
+        for (const sideEffect of context.afterCommit) {
+          try { sideEffect(); } catch (error) { console.error('Post-commit action failed', error); }
+        }
+        return result;
+      } catch (error) {
+        try { await connection.rollback(); } catch { /* Connection may already be gone. */ }
+        connection.release();
+        if (!isRetryable(error) || attempt >= 3) throw error;
+        await wait(20 + Math.floor(Math.random() * 60));
+      }
+    }
+  }
+
+  async readTransaction<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.transactionContext.getStore()) return operation();
+    const connection = await this.pool.getConnection();
+    try {
+      // Keep snapshot reports internally consistent even if a pooled connection was
+      // previously switched to READ COMMITTED for a write transaction.
+      await connection.query("SET SESSION transaction_isolation='REPEATABLE-READ'");
+      // TiDB 8.5 treats READ ONLY as a no-op unless compatibility functions are enabled.
+      await connection.query('START TRANSACTION');
+      const context: TransactionContext = { connection, afterCommit: [] };
+      const result = await this.transactionContext.run(context, operation);
+      await connection.commit();
+      return result;
+    } catch (error) {
+      try { await connection.rollback(); } catch { /* Connection may already be gone. */ }
+      throw error;
+    } finally {
+      connection.release();
+    }
+  }
+
   sequence(): number {
-    return this.get<{ value: number }>("UPDATE counters SET value=value+1 WHERE name='receive_seq' RETURNING value")!.value;
+    return ++this.receiveSequence;
   }
-  close() { this.db.close(); }
+
+  async ping() {
+    await this.pool.query('SELECT 1');
+  }
+
+  async close() {
+    await this.pool.end();
+  }
 }

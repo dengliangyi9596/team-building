@@ -9,7 +9,8 @@ import { Server } from 'socket.io';
 import { z } from 'zod';
 import QRCode from 'qrcode';
 import { Engine } from './engine.js';
-import { Store } from './store.js';
+import { Store, type DatabaseConfig } from './store.js';
+import { assertMigrated } from './migrations.js';
 import { AppError, check, cookieHash, digest, playerCookie, playerSession, requireStaff, screenCookie, staffSession, token, verifyPassword } from './security.js';
 import { CARD_STAGES, SCORE_PER_ANSWER } from '../shared/types.js';
 import { normalizeQuizAnswer } from '../shared/quiz.js';
@@ -46,11 +47,14 @@ const configSchema = z.object({
   minShakeIntervalMs: z.number().int().min(160).max(1000),
 });
 export interface AppOptions {
-  databasePath: string; publicOrigin: string; cookieSecure: boolean; trustProxy?: boolean; dev?: boolean;
+  database?: DatabaseConfig; store?: Store; publicOrigin: string; cookieSecure: boolean; trustProxy?: boolean; dev?: boolean;
   clock?: () => number; recover?: boolean; tick?: boolean;
 }
 export async function createApplication(options: AppOptions) {
-  const store = new Store(options.databasePath), engine = new Engine(store, options.clock, options.recover);
+  if (!options.store && !options.database) throw new Error('缺少 TiDB 配置');
+  const store = options.store ?? new Store(options.database!);
+  await assertMigrated(store);
+  const engine = await Engine.create(store, options.clock, options.recover);
   const app = express(), http = createServer(app);
   if (options.trustProxy) app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -75,122 +79,125 @@ export async function createApplication(options: AppOptions) {
   const loginLimit = rateLimit({ windowMs: 60_000, limit: 15, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: '登录尝试过于频繁，请稍后再操作' } });
   // Several dozen phones may share a single Wi-Fi/NAT address.
   const joinLimit = rateLimit({ windowMs: 60_000, limit: 240, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: '入场请求过于频繁，请联系管理员检查' } });
-  app.get('/api/health', (_req, res) => res.json({ ok: true, service: 'team-games' }));
-  app.get('/api/session', (req, res) => {
-    const staff = staffSession(store, req);
+  app.get('/api/health', async (_req, res) => {
+    await store.ping();
+    res.json({ ok: true, service: 'team-games' });
+  });
+  app.get('/api/session', async (req, res) => {
+    const staff = await staffSession(store, req);
     res.json(staff ? { username: staff.username, role: staff.role } : null);
   });
-  app.post('/api/login', loginLimit, (req, res) => {
+  app.post('/api/login', loginLimit, async (req, res) => {
     const { username, password } = z.object({ username: z.string().min(1).max(80), password: z.string().min(1).max(200) }).parse(req.body);
-    const staff = store.get('SELECT * FROM staff WHERE username=?', username);
+    const staff = await store.get('SELECT * FROM staff WHERE username=?', username);
     // Run password verification even for nonexistent users without exposing account existence.
     const ok = verifyPassword(password, staff?.password ?? `00000000000000000000000000000000:${'0'.repeat(128)}`);
     check(staff && ok, '账号或密码不正确', 401);
     const raw = token();
-    store.run('INSERT INTO staff_sessions VALUES(?,?,?)', digest(raw), staff.id, Date.now() + 12 * 60 * 60_000);
+    await store.run('INSERT INTO staff_sessions VALUES(?,?,?)', digest(raw), staff.id, Date.now() + 12 * 60 * 60_000);
     res.cookie('tg_staff', raw, { ...cookieOptions, maxAge: 12 * 60 * 60_000 }).json({ username: staff.username, role: staff.role });
   });
-  app.post('/api/logout', (req, res) => {
-    store.run('DELETE FROM staff_sessions WHERE hash=?', cookieHash(req, 'tg_staff'));
+  app.post('/api/logout', async (req, res) => {
+    await store.run('DELETE FROM staff_sessions WHERE hash=?', cookieHash(req, 'tg_staff'));
     res.clearCookie('tg_staff', cookieOptions).json({ ok: true });
   });
-  app.get('/api/activities', (req, res) => {
-    requireStaff(store, req);
-    res.json(store.all('SELECT id,code,name,rehearsal,ended,join_open AS joinOpen,created_at AS createdAt FROM activities ORDER BY created_at DESC'));
+  app.get('/api/activities', async (req, res) => {
+    await requireStaff(store, req);
+    res.json(await store.all('SELECT id,code,name,rehearsal,ended,join_open AS joinOpen,created_at AS createdAt FROM activities ORDER BY created_at DESC'));
   });
-  app.post('/api/activities', (req, res) => {
-    const staff = requireStaff(store, req, true);
+  app.post('/api/activities', async (req, res) => {
+    const staff = await requireStaff(store, req, true);
     const data = z.object({ name: z.string().trim().min(1).max(80), rehearsal: z.boolean() }).parse(req.body);
-    const a = engine.createActivity(data.name, data.rehearsal, staff.username);
+    const a = await engine.createActivity(data.name, data.rehearsal, staff.username);
     res.status(201).json({ id: a.id, code: a.code });
   });
-  app.get('/api/join/:code', (req, res) => {
-    const a = store.get('SELECT * FROM activities WHERE code=?', req.params.code);
+  app.get('/api/join/:code', async (req, res) => {
+    const a = await store.get('SELECT * FROM activities WHERE code=?', req.params.code);
     check(a, '活动不存在', 404);
-    const p = playerSession(store, a.id, cookieHash(req, playerCookie(a.id)), engine.now(), true);
+    const p = await playerSession(store, a.id, cookieHash(req, playerCookie(a.id)), engine.now(), true);
     res.json({ id: a.id, code: a.code, name: a.name, theme: a.theme, rehearsal: !!a.rehearsal,
       joinOpen: !!a.join_open, ended: !!a.ended, hasCredential: !!p });
   });
-  app.post('/api/join/:code', joinLimit, (req, res) => {
+  app.post('/api/join/:code', joinLimit, async (req, res) => {
     const data = z.object({
       employeeNo: z.string().trim().min(1).max(40), nickname: z.string().trim().min(1).max(16),
       avatar: z.number().int().min(0).max(7),
     }).parse(req.body);
-    const a = store.get('SELECT id FROM activities WHERE code=?', req.params.code);
+    const a = await store.get('SELECT id FROM activities WHERE code=?', req.params.code);
     check(a, '活动不存在', 404);
-    const result = engine.claim(String(req.params.code), data.employeeNo, data.nickname, data.avatar, cookieHash(req, playerCookie(a.id)));
+    const result = await engine.claim(String(req.params.code), data.employeeNo, data.nickname, data.avatar, cookieHash(req, playerCookie(a.id)));
     res.cookie(playerCookie(a.id), result.credential, cookieOptions).json({ activityId: a.id });
   });
-  function canRead(req: express.Request, id: string) {
-    const staff = staffSession(store, req);
-    const player = playerSession(store, id, cookieHash(req, playerCookie(id)), engine.now(), true);
-    const screen = store.get('SELECT hash FROM screen_sessions WHERE hash=? AND activity_id=? AND expires>?', cookieHash(req, screenCookie(id)), id, engine.now());
+  async function canRead(req: express.Request, id: string) {
+    const staff = await staffSession(store, req);
+    const player = await playerSession(store, id, cookieHash(req, playerCookie(id)), engine.now(), true);
+    const screen = await store.get('SELECT hash FROM screen_sessions WHERE hash=? AND activity_id=? AND expires>?', cookieHash(req, screenCookie(id)), id, engine.now());
     check(staff || player || screen, '请先加入活动、登录或取得大屏访问权限', 401);
     return { staff, player, screen };
   }
-  function editableActivity(id: string) {
-    const a = engine.activity(id), match = engine.currentMatch(id);
+  async function editableActivity(id: string) {
+    const a = await engine.activity(id), match = await engine.currentMatch(id);
     check(!a.ended, '活动已结束');
     check(!match || ['awarded', 'void'].includes(match.status) || match.practice && match.status === 'finished',
       '已准备或进行中的比赛不能更改题图，请完成或作废后修改');
   }
-  app.post('/api/activities/:id/images', (req, _res, next) => {
-    requireStaff(store, req, true);
-    editableActivity(uuid.parse(req.params.id));
+  app.post('/api/activities/:id/images', async (req, _res, next) => {
+    await requireStaff(store, req, true);
+    await editableActivity(uuid.parse(req.params.id));
     next();
-  }, express.raw({ type: ['image/png', 'image/jpeg', 'image/webp'], limit: '2mb' }), (req, res) => {
+  }, express.raw({ type: ['image/png', 'image/jpeg', 'image/webp'], limit: '2mb' }), async (req, res) => {
     const id = uuid.parse(req.params.id);
-    editableActivity(id);
+    await editableActivity(id);
     check(Buffer.isBuffer(req.body) && req.body.length > 0, '请选择 JPG、PNG 或 WebP 图片', 400);
     const mime = rasterMime(req.body, req.get('content-type')?.split(';')[0] ?? '');
     const imageId = randomUUID();
-    store.transaction(() => {
-      const usage = store.get('SELECT COUNT(*) AS count,COALESCE(SUM(length(bytes)),0) AS bytes FROM quiz_images WHERE activity_id=?', id);
+    await store.transaction(async () => {
+      const usage = await store.get('SELECT COUNT(*) AS count,COALESCE(SUM(LENGTH(bytes)),0) AS bytes FROM quiz_images WHERE activity_id=?', id);
       check(usage.count < 128 && usage.bytes + req.body.length <= 32 * 1024 * 1024, '本活动题图已达容量上限，请使用已有题图', 400);
-      store.run('INSERT INTO quiz_images VALUES(?,?,?,?,?)', imageId, id, mime, req.body, engine.now());
+      await store.run('INSERT INTO quiz_images VALUES(?,?,?,?,?)', imageId, id, mime, req.body, engine.now());
     });
     res.status(201).json({ url: `/api/activities/${id}/images/${imageId}` });
   });
-  app.get('/api/activities/:id/images/:imageId', (req, res) => {
+  app.get('/api/activities/:id/images/:imageId', async (req, res) => {
     const id = uuid.parse(req.params.id);
-    canRead(req, id);
-    const image = store.get('SELECT mime,bytes FROM quiz_images WHERE id=? AND activity_id=?', uuid.parse(req.params.imageId), id);
+    await canRead(req, id);
+    const image = await store.get('SELECT mime,bytes FROM quiz_images WHERE id=? AND activity_id=?', uuid.parse(req.params.imageId), id);
     check(image, '题图不存在', 404);
     res.type(image.mime).send(image.bytes);
   });
-  app.get('/api/activities/:id/snapshot', (req, res) => {
-    const id = uuid.parse(req.params.id), { staff, player } = canRead(req, id);
+  app.get('/api/activities/:id/snapshot', async (req, res) => {
+    const id = uuid.parse(req.params.id), { staff, player } = await canRead(req, id);
     const playerView = req.query.view === 'player' || !staff && !req.query.view;
-    res.json(engine.snapshot(id, playerView ? player?.id : undefined, staff, typeof req.query.pageId === 'string' ? req.query.pageId : undefined));
+    res.json(await engine.snapshot(id, playerView ? player?.id : undefined, staff, typeof req.query.pageId === 'string' ? req.query.pageId : undefined));
   });
-  app.get('/api/activities/:id/roster', (req, res) => {
-    requireStaff(store, req);
+  app.get('/api/activities/:id/roster', async (req, res) => {
+    await requireStaff(store, req);
     const id = uuid.parse(req.params.id);
-    const rows = store.all(`SELECT p.id,p.employee_no AS employeeNo,p.employee_name AS name,p.nickname,p.short_id AS shortId,
+    const rows = await store.all(`SELECT p.id,p.employee_no AS employeeNo,p.employee_name AS name,p.nickname,p.short_id AS shortId,
       p.issued,p.version,p.admitted_at AS admittedAt,COALESCE(r.ready,0) AS ready,r.mode,r.rtt
       FROM participants p LEFT JOIN readiness r ON r.participant_id=p.id AND r.activity_id=p.activity_id
       WHERE p.activity_id=? ORDER BY p.short_id`, id);
     res.json(rows.map(p => ({ ...p, online: [...engine.pages.values()].some(page => page.participantId === p.id) })));
   });
-  app.post('/api/activities/:id/roster', (req, res) => {
-    const staff = requireStaff(store, req, true), id = uuid.parse(req.params.id);
+  app.post('/api/activities/:id/roster', async (req, res) => {
+    const staff = await requireStaff(store, req, true), id = uuid.parse(req.params.id);
     const { rows } = z.object({ rows: z.array(z.object({ employeeNo: z.string().min(1).max(40), name: z.string().max(60).optional() })).min(1).max(1000) }).parse(req.body);
-    const match = engine.currentMatch(id);
+    const match = await engine.currentMatch(id);
     check(!match || !['running', 'interrupted'].includes(match.status), '比赛中不能调整名单，请在局间操作');
-    res.json(engine.importRoster(id, rows, staff.username));
+    res.json(await engine.importRoster(id, rows, staff.username));
   });
-  app.post('/api/activities/:id/revoke', (req, res) => {
-    const staff = requireStaff(store, req, true), id = uuid.parse(req.params.id);
+  app.post('/api/activities/:id/revoke', async (req, res) => {
+    const staff = await requireStaff(store, req, true), id = uuid.parse(req.params.id);
     const data = z.object({ participantId: uuid, version: z.number().int().min(0), requestId: requestIdSchema, reason: z.string().trim().min(2).max(200) }).parse(req.body);
-    res.json(engine.revoke(id, data.participantId, data.version, data.requestId, data.reason, staff.username));
+    res.json(await engine.revoke(id, data.participantId, data.version, data.requestId, data.reason, staff.username));
   });
-  app.get('/api/activities/:id/config', (req, res) => {
-    requireStaff(store, req, true);
-    const a = engine.activity(uuid.parse(req.params.id));
-    res.json({ name: a.name, theme: a.theme, joinOpen: !!a.join_open, active: !!a.active, config: engine.activityConfig(a.id) });
+  app.get('/api/activities/:id/config', async (req, res) => {
+    await requireStaff(store, req, true);
+    const a = await engine.activity(uuid.parse(req.params.id));
+    res.json({ name: a.name, theme: a.theme, joinOpen: !!a.join_open, active: !!a.active, config: await engine.activityConfig(a.id) });
   });
-  app.put('/api/activities/:id/config', (req, res) => {
-    const staff = requireStaff(store, req, true), id = uuid.parse(req.params.id);
+  app.put('/api/activities/:id/config', async (req, res) => {
+    const staff = await requireStaff(store, req, true), id = uuid.parse(req.params.id);
     const data = z.object({ name: z.string().trim().min(1).max(80), theme: z.string().max(160),
       joinOpen: z.boolean(), active: z.boolean(), config: configSchema }).parse(req.body);
     data.config.quizFlow = data.config.quiz.every(question => question.input === 'text') ? 'first-correct' : 'timed';
@@ -201,92 +208,98 @@ export async function createApplication(options: AppOptions) {
       const prefix = `/api/activities/${id}/images/`;
       const imageId = question.image!.startsWith(prefix) ? question.image!.slice(prefix.length) : '';
       check(builtIn || uuid.safeParse(imageId).success &&
-        !!store.get('SELECT id FROM quiz_images WHERE id=? AND activity_id=?', imageId, id), '题图不属于当前活动，请重新上传', 400);
+        !!await store.get('SELECT id FROM quiz_images WHERE id=? AND activity_id=?', imageId, id), '题图不属于当前活动，请重新上传', 400);
     }
-    const match = engine.currentMatch(id);
+    const match = await engine.currentMatch(id);
     check(!match || ['awarded', 'void'].includes(match.status) || match.practice && match.status === 'finished', '已准备或进行中的比赛配置已冻结，请完成或作废后修改');
-    check(!engine.activity(id).ended, '活动已结束');
-    store.transaction(() => {
-      store.run('UPDATE activities SET name=?,theme=?,join_open=?,active=?,config=? WHERE id=?', data.name, data.theme, +data.joinOpen, +data.active, JSON.stringify(data.config), id);
-      engine.audit(id, staff.username, 'config-update', { reviewed: data.config.contentReviewed });
-      engine.touch(id);
+    check(!(await engine.activity(id)).ended, '活动已结束');
+    await store.transaction(async () => {
+      await store.run('UPDATE activities SET name=?,theme=?,join_open=?,active=?,config=? WHERE id=?', data.name, data.theme, +data.joinOpen, +data.active, JSON.stringify(data.config), id);
+      await engine.audit(id, staff.username, 'config-update', { reviewed: data.config.contentReviewed });
+      await engine.touch(id);
     });
     res.json({ saved: true });
   });
-  app.post('/api/activities/:id/join-status', (req, res) => {
-    const staff = requireStaff(store, req, true), id = uuid.parse(req.params.id);
+  app.post('/api/activities/:id/join-status', async (req, res) => {
+    const staff = await requireStaff(store, req, true), id = uuid.parse(req.params.id);
     const { open } = z.object({ open: z.boolean() }).parse(req.body);
-    check(!engine.activity(id).ended, '活动已结束');
-    store.transaction(() => { store.run('UPDATE activities SET join_open=? WHERE id=?', +open, id); engine.audit(id, staff.username, 'join-status', { open }); engine.touch(id); });
+    check(!(await engine.activity(id)).ended, '活动已结束');
+    await store.transaction(async () => {
+      await store.run('UPDATE activities SET join_open=? WHERE id=?', +open, id);
+      await engine.audit(id, staff.username, 'join-status', { open });
+      await engine.touch(id);
+    });
     res.json({ open });
   });
-  app.post('/api/activities/:id/host-lock', (req, res) => {
-    const staff = requireStaff(store, req), id = uuid.parse(req.params.id);
+  app.post('/api/activities/:id/host-lock', async (req, res) => {
+    const staff = await requireStaff(store, req), id = uuid.parse(req.params.id);
     const { pageId, force } = z.object({ pageId: pageIdSchema, force: z.boolean().default(false) }).parse(req.body);
-    res.json(engine.acquireHost(id, staff, pageId, force));
+    res.json(await engine.acquireHost(id, staff, pageId, force));
   });
-  app.post('/api/activities/:id/host-release', (req, res) => {
-    const staff = requireStaff(store, req), id = uuid.parse(req.params.id);
+  app.post('/api/activities/:id/host-release', async (req, res) => {
+    const staff = await requireStaff(store, req), id = uuid.parse(req.params.id);
     const { pageId } = z.object({ pageId: pageIdSchema }).parse(req.body);
-    engine.requireHost(id, staff, pageId);
-    store.run('DELETE FROM host_locks WHERE activity_id=?', id);
-    engine.audit(id, staff.username, 'host-release', {});
+    await store.transaction(async () => {
+      await engine.requireHost(id, staff, pageId);
+      await store.run('DELETE FROM host_locks WHERE activity_id=?', id);
+      await engine.audit(id, staff.username, 'host-release', {});
+    });
     res.json({ released: true });
   });
-  app.post('/api/activities/:id/command', (req, res) => {
-    const staff = requireStaff(store, req), id = uuid.parse(req.params.id);
+  app.post('/api/activities/:id/command', async (req, res) => {
+    const staff = await requireStaff(store, req), id = uuid.parse(req.params.id);
     const data = z.object({ pageId: pageIdSchema, requestId: requestIdSchema, revision: z.number().int(),
       action: z.enum(['prepare', 'select-card', 'open', 'close', 'reveal', 'next', 'skip-question', 'void-round', 'void-match', 'settle', 'award']),
       args: z.object({ practice: z.boolean().optional(), kind: z.enum(['quiz', 'shake', 'cards']).optional(),
         slot: z.number().int().min(0).max(51).optional(), roundId: uuid.optional(), reason: z.string().max(200).optional() }).default({}) }).parse(req.body);
-    res.json(engine.command(id, staff, data.pageId, data.requestId, data.revision, data.action, data.args));
+    res.json(await engine.command(id, staff, data.pageId, data.requestId, data.revision, data.action, data.args));
   });
-  app.post('/api/activities/:id/finish', (req, res) => {
-    const staff = requireStaff(store, req, true), id = uuid.parse(req.params.id);
+  app.post('/api/activities/:id/finish', async (req, res) => {
+    const staff = await requireStaff(store, req, true), id = uuid.parse(req.params.id);
     const { requestId } = z.object({ requestId: requestIdSchema }).parse(req.body);
-    res.json(engine.finish(id, requestId, staff.username));
+    res.json(await engine.finish(id, requestId, staff.username));
   });
-  app.post('/api/activities/:id/prizes/:prizeId/claim', (req, res) => {
-    const staff = requireStaff(store, req, true), id = uuid.parse(req.params.id), prizeId = uuid.parse(req.params.prizeId);
-    const prize = store.get('SELECT * FROM prizes WHERE id=? AND activity_id=?', prizeId, id);
+  app.post('/api/activities/:id/prizes/:prizeId/claim', async (req, res) => {
+    const staff = await requireStaff(store, req, true), id = uuid.parse(req.params.id), prizeId = uuid.parse(req.params.prizeId);
+    const prize = await store.get('SELECT * FROM prizes WHERE id=? AND activity_id=?', prizeId, id);
     check(prize, '领奖记录不存在', 404);
-    store.transaction(() => {
-      store.run('UPDATE prizes SET claimed_at=COALESCE(claimed_at,?) WHERE id=?', engine.now(), prizeId);
-      engine.audit(id, staff.username, 'prize-claim', { prizeId });
-      engine.touch(id);
+    await store.transaction(async () => {
+      await store.run('UPDATE prizes SET claimed_at=COALESCE(claimed_at,?) WHERE id=?', engine.now(), prizeId);
+      await engine.audit(id, staff.username, 'prize-claim', { prizeId });
+      await engine.touch(id);
     });
     res.json({ claimed: true });
   });
-  app.post('/api/activities/:id/screen-key', (req, res) => {
-    const staff = requireStaff(store, req, true), id = uuid.parse(req.params.id), key = token();
-    engine.activity(id);
-    store.transaction(() => {
-      store.run('UPDATE activities SET screen_hash=? WHERE id=?', digest(key), id);
-      store.run('DELETE FROM screen_sessions WHERE activity_id=?', id);
-      engine.audit(id, staff.username, 'screen-key-rotate', {});
+  app.post('/api/activities/:id/screen-key', async (req, res) => {
+    const staff = await requireStaff(store, req, true), id = uuid.parse(req.params.id), key = token();
+    await engine.activity(id);
+    await store.transaction(async () => {
+      await store.run('UPDATE activities SET screen_hash=? WHERE id=?', digest(key), id);
+      await store.run('DELETE FROM screen_sessions WHERE activity_id=?', id);
+      await engine.audit(id, staff.username, 'screen-key-rotate', {});
     });
     res.json({ url: `${origin}/screen/${id}#access=${key}` });
   });
-  app.post('/api/activities/:id/screen-session', (req, res) => {
-    const id = uuid.parse(req.params.id), a = engine.activity(id);
+  app.post('/api/activities/:id/screen-session', async (req, res) => {
+    const id = uuid.parse(req.params.id), a = await engine.activity(id);
     const { key } = z.object({ key: z.string().min(20).max(100) }).parse(req.body);
     check(a.screen_hash && a.screen_hash === digest(key), '大屏访问凭据无效', 403);
     const session = token();
-    store.run('INSERT INTO screen_sessions VALUES(?,?,?)', digest(session), id, engine.now() + 24 * 60 * 60_000);
+    await store.run('INSERT INTO screen_sessions VALUES(?,?,?)', digest(session), id, engine.now() + 24 * 60 * 60_000);
     res.cookie(screenCookie(id), session, cookieOptions).json({ ok: true });
   });
   app.get('/api/activities/:id/qr', async (req, res) => {
     const id = uuid.parse(req.params.id);
-    canRead(req, id);
-    const a = engine.activity(id);
+    await canRead(req, id);
+    const a = await engine.activity(id);
     res.type('image/svg+xml').send(await QRCode.toString(`${origin}/join/${a.code}`, { type: 'svg', margin: 1, width: 220 }));
   });
-  app.get('/api/activities/:id/audit', (req, res) => {
-    requireStaff(store, req, true);
-    res.json(store.all('SELECT id,actor,action,detail,created_at AS createdAt FROM audit WHERE activity_id=? ORDER BY id DESC LIMIT 500', uuid.parse(req.params.id)));
+  app.get('/api/activities/:id/audit', async (req, res) => {
+    await requireStaff(store, req, true);
+    res.json(await store.all('SELECT id,actor,action,detail,created_at AS createdAt FROM audit WHERE activity_id=? ORDER BY created_at DESC,id DESC LIMIT 500', uuid.parse(req.params.id)));
   });
-  app.get('/api/activities/:id/export', (req, res) => {
-    requireStaff(store, req, true);
+  app.get('/api/activities/:id/export', async (req, res) => {
+    await requireStaff(store, req, true);
     const id = uuid.parse(req.params.id);
     const cell = (value: unknown) => {
       let text = String(value ?? '');
@@ -294,29 +307,29 @@ export async function createApplication(options: AppOptions) {
       return `"${text.replaceAll('"', '""')}"`;
     };
     const rows: unknown[][] = [['工号', '姓名', '昵称', '参赛编号', '比赛', '主成绩', '正确题数', '有效用时秒', '接收序号', '领奖资格', '奖级', '已领取']];
-    const matches = store.all('SELECT * FROM matches WHERE activity_id=? ORDER BY created_at', id);
-    for (const m of matches) for (const ranking of engine.rankings(m)) {
-      const p = store.get('SELECT * FROM participants WHERE id=?', ranking.participantId);
-      const prize = store.get('SELECT * FROM prizes WHERE activity_id=? AND participant_id=?', id, p.id);
+    const matches = await store.all('SELECT * FROM matches WHERE activity_id=? ORDER BY created_at', id);
+    for (const m of matches) for (const ranking of await engine.rankings(m)) {
+      const p = await store.get('SELECT * FROM participants WHERE id=?', ranking.participantId);
+      const prize = await store.get('SELECT * FROM prizes WHERE activity_id=? AND participant_id=?', id, p.id);
       rows.push([p.employee_no, p.employee_name, p.nickname, p.short_id, engine.title(m), ranking.score, ranking.correct,
         (ranking.timeMs / 1000).toFixed(1), ranking.receiveSeq, ranking.eligible ? '是' : '否', prize?.tier ?? '', prize?.claimed_at ? '是' : '否']);
     }
     res.setHeader('Content-Disposition', 'attachment; filename="results.csv"');
     res.type('text/csv; charset=utf-8').send('\uFEFF' + rows.map(row => row.map(cell).join(',')).join('\r\n'));
   });
-  app.get('/api/activities/:id/records', (req, res) => {
-    requireStaff(store, req, true);
-    const id = uuid.parse(req.params.id), a = engine.activity(id);
+  app.get('/api/activities/:id/records', async (req, res) => {
+    await requireStaff(store, req, true);
+    const id = uuid.parse(req.params.id), a = await engine.activity(id);
     // Private, authenticated download: contains unrevealed answers, never sent to player or screen.
     res.attachment('activity-records.json').json({
       exportedAt: engine.now(), activity: { id, name: a.name, rehearsal: !!a.rehearsal },
-      matches: store.all('SELECT * FROM matches WHERE activity_id=?', id),
-      rounds: store.all('SELECT r.* FROM rounds r JOIN matches m ON m.id=r.match_id WHERE m.activity_id=?', id),
-      cardDecks: store.all('SELECT d.* FROM card_decks d JOIN matches m ON m.id=d.match_id WHERE m.activity_id=?', id),
-      answers: store.all('SELECT x.* FROM answers x JOIN rounds r ON r.id=x.round_id JOIN matches m ON m.id=r.match_id WHERE m.activity_id=?', id),
-      textAnswers: store.all('SELECT x.* FROM text_answers x JOIN rounds r ON r.id=x.round_id JOIN matches m ON m.id=r.match_id WHERE m.activity_id=?', id),
-      actions: store.all('SELECT x.* FROM shake_actions x JOIN rounds r ON r.id=x.round_id JOIN matches m ON m.id=r.match_id WHERE m.activity_id=?', id),
-      audit: store.all('SELECT * FROM audit WHERE activity_id=?', id),
+      matches: await store.all('SELECT * FROM matches WHERE activity_id=?', id),
+      rounds: await store.all('SELECT r.* FROM rounds r JOIN matches m ON m.id=r.match_id WHERE m.activity_id=?', id),
+      cardDecks: await store.all('SELECT d.* FROM card_decks d JOIN matches m ON m.id=d.match_id WHERE m.activity_id=?', id),
+      answers: await store.all('SELECT x.* FROM answers x JOIN rounds r ON r.id=x.round_id JOIN matches m ON m.id=r.match_id WHERE m.activity_id=?', id),
+      textAnswers: await store.all('SELECT x.* FROM text_answers x JOIN rounds r ON r.id=x.round_id JOIN matches m ON m.id=r.match_id WHERE m.activity_id=?', id),
+      actions: await store.all('SELECT x.* FROM shake_actions x JOIN rounds r ON r.id=x.round_id JOIN matches m ON m.id=r.match_id WHERE m.activity_id=?', id),
+      audit: await store.all('SELECT * FROM audit WHERE activity_id=?', id),
     });
   });
   const io = new Server(http, {
@@ -326,40 +339,56 @@ export async function createApplication(options: AppOptions) {
     pingInterval: 5000, pingTimeout: 8000,
   });
   const pending = new Map<string, ReturnType<typeof setTimeout>>();
+  const broadcasts = new Set<Promise<void>>();
+  let closing = false;
   function requestLike(socket: any) { return { headers: socket.request.headers } as express.Request; }
   engine.onChange = id => {
-    if (pending.has(id)) return;
+    if (closing || pending.has(id)) return;
     pending.set(id, setTimeout(() => {
       pending.delete(id);
-      for (const socket of io.sockets.sockets.values()) {
-        if (socket.data.activityId !== id) continue;
-        try {
-          const access = canRead(requestLike(socket), id);
-          socket.emit('snapshot', engine.snapshot(id, socket.data.role === 'player' ? access.player?.id : undefined,
-            socket.data.role === 'host' ? access.staff : undefined, socket.data.pageId));
-        } catch { socket.emit('access-revoked'); socket.disconnect(true); }
-      }
+      if (closing) return;
+      const task = (async () => {
+        for (const socket of io.sockets.sockets.values()) {
+          if (socket.data.activityId !== id) continue;
+          try {
+            const access = await canRead(requestLike(socket), id);
+            socket.emit('snapshot', await engine.snapshot(id, socket.data.role === 'player' ? access.player?.id : undefined,
+              socket.data.role === 'host' ? access.staff : undefined, socket.data.pageId));
+          } catch (error) {
+            if (error instanceof AppError && [401, 403].includes(error.status)) {
+              socket.emit('access-revoked');
+              socket.disconnect(true);
+            } else {
+              console.error('Snapshot broadcast failed', error);
+            }
+          }
+        }
+      })();
+      broadcasts.add(task);
+      void task.finally(() => { broadcasts.delete(task); });
     }, 160));
   };
   io.on('connection', socket => {
     let messages = 0, rateStart = Date.now();
-    function handler(event: string, fn: (data: any) => unknown) {
+    function handler(event: string, fn: (data: any) => unknown | Promise<unknown>) {
       socket.on(event, (data, ack) => {
         if (typeof ack !== 'function') return;
-        try {
-          if (Date.now() - rateStart > 1000) { messages = 0; rateStart = Date.now(); }
-          check(++messages <= 20, '操作过于频繁', 429);
-          ack({ ok: true, data: fn(data) });
-        } catch (error) {
-          ack({ ok: false, error: error instanceof AppError ? error.message : error instanceof z.ZodError ? '请求格式不正确' : '操作未完成，请联系管理员' });
-          if (!(error instanceof AppError || error instanceof z.ZodError)) console.error('Socket operation failed', error);
-        }
+        void (async () => {
+          try {
+            if (Date.now() - rateStart > 1000) { messages = 0; rateStart = Date.now(); }
+            check(++messages <= 20, '操作过于频繁', 429);
+            ack({ ok: true, data: await fn(data) });
+          } catch (error) {
+            ack({ ok: false, error: error instanceof AppError ? error.message : error instanceof z.ZodError ? '请求格式不正确' : '操作未完成，请联系管理员' });
+            if (!(error instanceof AppError || error instanceof z.ZodError)) console.error('Socket operation failed', error);
+          }
+        })();
       });
     }
-    handler('subscribe', data => {
+    handler('subscribe', async data => {
       const { activityId, pageId, role } = z.object({ activityId: uuid, pageId: pageIdSchema, role: z.enum(['player', 'host', 'screen']) }).parse(data);
       check(!socket.data.activityId || socket.data.activityId === activityId, '同一连接不能切换活动');
-      const access = canRead(requestLike(socket), activityId);
+      const access = await canRead(requestLike(socket), activityId);
       if (role === 'player') {
         check(access.player, '请先使用工号领取凭证', 401);
         const hash = cookieHash(requestLike(socket), playerCookie(activityId));
@@ -371,32 +400,32 @@ export async function createApplication(options: AppOptions) {
       return engine.snapshot(activityId, role === 'player' ? access.player?.id : undefined, role === 'host' ? access.staff : undefined, pageId);
     });
     handler('clock', () => ({ serverTime: engine.now() }));
-    const player = () => {
+    const player = async () => {
       const id = socket.data.activityId;
       check(id && socket.data.role === 'player', '当前连接不是参与者操作端', 403);
       const hash = cookieHash(requestLike(socket), playerCookie(id));
-      const p = playerSession(store, id, hash, engine.now());
+      const p = await playerSession(store, id, hash, engine.now());
       check(p, '参赛凭证已失效，请联系管理员', 401);
       engine.requirePage(hash, socket.data.pageId, socket.id);
       return { id, p };
     };
-    handler('ready', data => {
-      const { id, p } = player();
+    handler('ready', async data => {
+      const { id, p } = await player();
       const input = z.object({ mode: z.enum(['motion', 'click', 'simulation']), rtt: z.number().min(0).max(1000) }).parse(data);
       return engine.setReady(id, p.id, input.mode, input.rtt);
     });
-    handler('answer', data => {
-      const { id, p } = player();
+    handler('answer', async data => {
+      const { id, p } = await player();
       const input = z.object({ roundId: uuid, requestId: requestIdSchema, choice: z.number().int() }).parse(data);
       return engine.answer(id, p.id, input.roundId, input.requestId, input.choice);
     });
-    handler('answer-text', data => {
-      const { id, p } = player();
+    handler('answer-text', async data => {
+      const { id, p } = await player();
       const input = z.object({ roundId: uuid, requestId: requestIdSchema, answer: z.string().min(1).max(80) }).parse(data);
       return engine.answerText(id, p.id, input.roundId, input.requestId, input.answer);
     });
-    handler('shake', data => {
-      const { id, p } = player();
+    handler('shake', async data => {
+      const { id, p } = await player();
       const input = z.object({ roundId: uuid, requestId: requestIdSchema,
         actions: z.array(z.object({ index: z.number().int().positive(), relativeMs: z.number().int().nonnegative() })).min(1).max(10) }).parse(data);
       return engine.shake(id, p.id, input.roundId, input.requestId, input.actions);
@@ -406,8 +435,11 @@ export async function createApplication(options: AppOptions) {
       if (socket.data.activityId) engine.onChange(socket.data.activityId);
     });
   });
+  let ticking = false;
   const timer = options.tick === false ? null : setInterval(() => {
-    try { engine.tick(); } catch (error) { console.error('Round deadline update failed', error); }
+    if (ticking) return;
+    ticking = true;
+    void engine.tick().catch(error => console.error('Round deadline update failed', error)).finally(() => { ticking = false; });
   }, 100);
   let vite: { close(): Promise<void> } | undefined;
   if (options.dev) {
@@ -433,13 +465,15 @@ export async function createApplication(options: AppOptions) {
   return {
     app, http, io, store, engine,
     async close() {
+      closing = true;
       if (timer) clearInterval(timer);
       for (const handle of pending.values()) clearTimeout(handle);
       pending.clear();
       await vite?.close();
       await new Promise<void>(done => io.close(() => done()));
       if (http.listening) await new Promise<void>((done, reject) => http.close(error => error ? reject(error) : done()));
-      store.close();
+      await Promise.allSettled([...broadcasts]);
+      await store.close();
     },
   };
 }

@@ -11,17 +11,18 @@
     "build": "npm run typecheck && vite build && tsc -p tsconfig.server.json",
     "typecheck": "vue-tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json",
     "start": "node dist/server/index.js",
+    "migrate": "tsx src/server/cli.ts migrate",
     "init": "tsx src/server/cli.ts init",
-    "backup": "tsx src/server/cli.ts backup",
+    "db:check": "tsx src/server/cli.ts check",
     "test": "tsx --test tests/*.test.ts",
     "test:load": "tsx tools/load-test.ts"
   },
   "dependencies": {
-    "better-sqlite3": "13.2.0",
     "cookie": "2.0.2",
     "express": "5.3.0",
     "express-rate-limit": "8.7.6",
     "helmet": "9.0.0",
+    "mysql2": "3.27.0",
     "qrcode": "1.5.4",
     "socket.io": "4.8.4",
     "socket.io-client": "4.8.4",
@@ -29,7 +30,6 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "9.6.0",
     "@types/express": "5.0.6",
     "@types/node": "22.20.8",
     "@types/qrcode": "1.5.6",

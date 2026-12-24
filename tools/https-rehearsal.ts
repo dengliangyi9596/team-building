@@ -1,4 +1,4 @@
-// Isolated, short-lived phone testing. Never loads .env or opens data/games.sqlite.
+// Isolated, short-lived phone testing. Uses a temporary TiDB database and never loads .env.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { createApplication } from '../src/server/app.js';
 import { hashPassword } from '../src/server/security.js';
+import { createIsolatedDatabase } from './tidb-fixture.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const executable = process.argv[2];
@@ -22,6 +23,7 @@ if (!executable || (!useSsh && !isAbsolute(executable)) || !Number.isInteger(min
 type Exit = { code: number | null; signal: NodeJS.Signals | null };
 const children = new Map<ChildProcess, Promise<Exit>>();
 let application: Awaited<ReturnType<typeof createApplication>> | undefined;
+let database: Awaited<ReturnType<typeof createIsolatedDatabase>> | undefined;
 let expiration: ReturnType<typeof setTimeout> | undefined;
 let shutdownTask: Promise<void> | undefined;
 let stopping = false;
@@ -69,6 +71,10 @@ function shutdown(code: number, reason: string): Promise<void> {
     if (application) {
       await application.close();
       application = undefined;
+    }
+    if (database) {
+      await database.drop();
+      database = undefined;
     }
     console.log('临时入口与内存数据已关闭；原本的服务、数据库、.env 和 dist 未修改。');
   })().catch(error => {
@@ -168,8 +174,9 @@ try {
 
   // Production-style static assets, not a publicly exposed Vite development server.
   process.chdir(workspace);
+  database = await createIsolatedDatabase('https');
   application = await createApplication({
-    databasePath: ':memory:', publicOrigin: origin, cookieSecure: true, trustProxy: true,
+    database: database.config, publicOrigin: origin, cookieSecure: true, trustProxy: true,
   });
   // Compress only the temporary build's exact JS/CSS paths; preserve the application's
   // existing HTTP and Socket.IO handlers for every other request.
@@ -204,12 +211,12 @@ try {
     }
   });
   const username = 'phone-test', password = randomBytes(18).toString('base64url');
-  application.store.run('INSERT INTO staff VALUES(?,?,?,?)', randomUUID(), username, hashPassword(password), 'admin');
-  const activity = application.engine.createActivity('手机摇一摇 · 临时独立演练', true);
-  application.engine.importRoster(activity.id, Array.from({ length: 30 }, (_, i) => ({
+  await application.store.run('INSERT INTO staff VALUES(?,?,?,?)', randomUUID(), username, hashPassword(password), 'admin');
+  const activity = await application.engine.createActivity('手机摇一摇 · 临时独立演练', true);
+  await application.engine.importRoster(activity.id, Array.from({ length: 30 }, (_, i) => ({
     employeeNo: String(i + 1).padStart(4, '0'), name: `测试同事${i + 1}`,
   })), 'https-test');
-  application.engine.prepare(activity.id, true, 'shake');
+  await application.store.transaction(() => application!.engine.prepare(activity.id, true, 'shake'));
   await new Promise<void>((accept, reject) => {
     application!.http.once('error', reject);
     application!.http.listen(port, '127.0.0.1', accept);

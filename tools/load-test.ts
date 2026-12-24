@@ -4,20 +4,23 @@ import { io, type Socket } from 'socket.io-client';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createApplication } from '../src/server/app.js';
 import { digest, playerCookie } from '../src/server/security.js';
+import { createIsolatedDatabase } from './tidb-fixture.js';
 
-// In-memory rehearsal only. Never targets a user-supplied or production URL.
+// Isolated TiDB rehearsal only. Never targets production data or a user-supplied URL.
 const count = Number(process.env.TEST_PLAYERS ?? 60);
 if (!Number.isInteger(count) || count < 1 || count > 200) throw new Error('TEST_PLAYERS must be 1..200');
 let time = Date.now();
-const app = await createApplication({ databasePath: ':memory:', publicOrigin: 'http://localhost:3000',
+const database = await createIsolatedDatabase('load');
+const app = await createApplication({ database: database.config, publicOrigin: 'http://localhost:3000',
   cookieSecure: false, clock: () => time, tick: false });
 const sockets: Socket[] = [];
 try {
   await new Promise<void>(done => app.http.listen(0, '127.0.0.1', done));
   const url = `http://127.0.0.1:${(app.http.address() as { port: number }).port}`;
-  const a = app.engine.createActivity('隔离压测演练', true);
-  app.engine.importRoster(a.id, Array.from({ length: count }, (_, i) => ({ employeeNo: `L${i}` })), 'test');
-  const players = Array.from({ length: count }, (_, i) => app.engine.claim(a.code, `L${i}`, `压测${i}`, i % 8, ''));
+  const a = await app.engine.createActivity('隔离压测演练', true);
+  await app.engine.importRoster(a.id, Array.from({ length: count }, (_, i) => ({ employeeNo: `L${i}` })), 'test');
+  const players = [];
+  for (let i = 0; i < count; i++) players.push(await app.engine.claim(a.code, `L${i}`, `压测${i}`, i % 8, ''));
   const emit = (socket: Socket, event: string, payload: unknown) => new Promise<any>((resolve, reject) => {
     socket.timeout(5000).emit(event, payload, (err: Error | null, response: any) =>
       err ? reject(err) : response.ok ? resolve(response.data) : reject(new Error(response.error)));
@@ -32,14 +35,17 @@ try {
   }));
   const connectedMs = performance.now() - started;
   const host = { id: 'load', username: 'load', role: 'admin' as const, hash: digest('load-test') }, page = randomUUID();
-  const command = (action: string, args = {}) => {
-    app.engine.acquireHost(a.id, host, page);
-    app.engine.command(a.id, host, page, randomUUID(), app.engine.activity(a.id).revision, action, args);
+  const command = async (action: string, args = {}) => {
+    await app.engine.acquireHost(a.id, host, page);
+    return app.engine.command(a.id, host, page, randomUUID(), (await app.engine.activity(a.id)).revision, action, args);
   };
-  command('prepare', { practice: true, kind: 'shake' });
+  await command('prepare', { practice: true, kind: 'shake' });
   for (const socket of sockets) await emit(socket, 'ready', { mode: 'simulation', rtt: 10 });
-  command('open'); time += 3500; app.engine.tick();
-  const round = app.engine.currentRound(app.engine.currentMatch(a.id).id)!;
+  await command('open');
+  time += 3500;
+  await app.engine.tick();
+  const match = await app.engine.currentMatch(a.id);
+  const round = await app.engine.currentRound(match.id);
   const latency: number[] = [];
   for (let index = 1; index <= 20; index++) {
     await delay(200);
@@ -51,12 +57,13 @@ try {
     }));
   }
   latency.sort((a, b) => a - b);
-  const saved = app.store.get('SELECT COUNT(*) AS n FROM shake_actions').n;
+  const saved = (await app.store.get('SELECT COUNT(*) AS n FROM shake_actions')).n;
   if (saved !== count * 20) throw new Error(`Action loss: ${saved}/${count * 20}`);
   console.log(JSON.stringify({ players: count, connectionsMs: Math.round(connectedMs), acceptedActions: saved,
     ackMedianMs: Math.round(latency[Math.floor(latency.length * .5)]), ackP95Ms: Math.round(latency[Math.floor(latency.length * .95)]),
-    note: '本机内存库、模拟时钟与模拟动作；不证明公网、磁盘或真机容量。' }, null, 2));
+    note: '隔离 TiDB、模拟时钟与模拟动作；不证明公网或真机容量.' }, null, 2));
 } finally {
   for (const socket of sockets) socket.disconnect();
   await app.close();
+  await database.drop();
 }
