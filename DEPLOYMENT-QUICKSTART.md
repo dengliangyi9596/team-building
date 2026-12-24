@@ -65,6 +65,8 @@ docker compose ps
 
 `migrate` 只允许发布任务执行；`init` 创建管理员和独立演练活动，重复执行不会覆盖已有密码。`/api/health` 会检查 TiDB 连接。
 
+建表 DDL 位于 `migrations/0001_initial_schema.sql`；后续结构变化新增递增编号的 SQL 文件，不修改已发布文件。
+
 ## 4. Nginx 与验收
 
 按 [Nginx 示例](deploy/nginx.conf.example) 配置域名和 WebSocket 代理，检查后按运维流程加载。验收：

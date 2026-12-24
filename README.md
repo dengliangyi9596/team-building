@@ -163,6 +163,7 @@ docker compose ps
 ## 目录
 
 ```text
+migrations/   编号 DDL 文件与数据库版本迁移
 src/server/   HTTP、鉴权、TiDB、状态机、计分、CLI
 src/shared/   共用类型与固定奖池规则
 web/          Vue 四入口、体感检测及统一请求反馈

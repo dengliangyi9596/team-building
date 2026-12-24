@@ -80,6 +80,8 @@ npm run migrate
 npm run db:check
 ```
 
+DDL 位于仓库根目录 `migrations/`，按 `0001_initial_schema.sql`、后续递增编号文件执行。已发布的迁移文件不再修改；新增变更使用下一个编号文件。`npm run migrate` 会读取这些 SQL 文件并记录已执行版本。
+
 容器环境：
 
 ```sh
