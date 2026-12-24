@@ -1,0 +1,34 @@
+name: team-games
+services:
+  app:
+    image: team-games:${IMAGE_TAG:-0.1.0}
+    build: .
+    restart: unless-stopped
+    environment:
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?Please configure PUBLIC_ORIGIN}
+      COOKIE_SECURE: "true"
+      TRUST_PROXY: "true"
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      HOST_USERNAME: ${HOST_USERNAME:-host}
+      HOST_PASSWORD: ${HOST_PASSWORD:-}
+    volumes:
+      - game-data:/app/data
+      - game-backups:/app/backups
+    # Existing host Nginx proxies to this loopback-only port.
+    ports:
+      - "127.0.0.1:${APP_PORT:-3000}:3000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  game-data:
+  game-backups:

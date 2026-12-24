@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500">
+  <rect width="800" height="500" rx="24" fill="#f0f4f8"/>
+  <path d="M80 442h640" stroke="#d2dce6" stroke-width="3"/>
+  <path d="M447 440V274h277v166" fill="#e1e8ef"/>
+  <path d="M448 274h275" stroke="#aebfcf" stroke-width="6"/>
+  <rect x="494" y="225" width="181" height="13" rx="4" fill="#a08a73"/>
+  <path d="M513 238v35m141-35v35" stroke="#a08a73" stroke-width="7"/>
+  <path d="M562 224v-47c0-39 55-39 55 0v47" fill="#7a8fa7"/>
+  <circle cx="588" cy="135" r="27" fill="#e5ba98"/>
+  <path d="M563 133c-5-35 49-42 52 0l-19-10-23 4" fill="#4c586c"/>
+  <path d="m582 162 7 16 8-16" fill="#f8f8f5"/><path d="m588 176-4 31 8 10 7-10-6-31" fill="#a16d66"/>
+  <path d="M172 438V320c0-52 76-52 76 0v118" fill="#c5957d"/>
+  <circle cx="210" cy="268" r="34" fill="#e5ba98"/>
+  <path d="M178 268c-4-46 64-48 67-4l-21-14-31 5" fill="#4c586c"/>
+  <path d="m240 331 39-29 24 14m-118 16-28 36" stroke="#e5ba98" stroke-width="15" fill="none" stroke-linecap="round"/>
+  <g transform="rotate(-8 308 344)">
+    <rect x="275" y="285" width="99" height="126" rx="9" fill="#fff" stroke="#9fb2c5" stroke-width="3"/>
+    <rect x="298" y="278" width="52" height="18" rx="6" fill="#9fb2c5"/>
+    <path d="m290 317 5 5 9-10m-14 32 5 5 9-10m-14 32 5 5 9-10" stroke="#6c9d83" stroke-width="3" fill="none"/>
+    <path d="M315 318h42m-42 27h42m-42 27h30" stroke="#c3cfdb" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <path d="M349 257c4-93 73-151 163-143" fill="none" stroke="#8ba7bb" stroke-width="9" stroke-dasharray="13 9"/>
+  <path d="m488 98 28 16-28 15" fill="none" stroke="#8ba7bb" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="74" y="82" width="242" height="86" rx="18" fill="#fff" stroke="#c4d2df" stroke-width="2"/>
+  <path d="m253 168-13 24 38-24" fill="#fff" stroke="#c4d2df" stroke-width="2"/>
+  <text x="96" y="117" font-family="system-ui,PingFang SC,sans-serif" font-size="32" fill="#53677c">确认优先级</text>
+  <text x="96" y="154" font-family="system-ui,PingFang SC,sans-serif" font-size="32" fill="#53677c">我同步进度</text>
+</svg>

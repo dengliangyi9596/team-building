@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500">
+  <rect width="800" height="500" rx="24" fill="#f8f3ed"/>
+  <ellipse cx="400" cy="448" rx="265" ry="18" fill="#e9e0d7"/>
+  <path d="M251 416v-57c-46-30-67-74-67-126 0-100 82-174 193-174 109 0 190 69 190 160l39 73h-50v67h-68v57" fill="#fffdfa" stroke="#b8aa9b" stroke-width="4"/>
+  <path d="M252 358c41 18 83 23 125 12" fill="none" stroke="#d8ccbf" stroke-width="4"/>
+  <rect x="343" y="91" width="113" height="42" rx="11" fill="#fff" stroke="#aa9483" stroke-width="3"/>
+  <rect x="456" y="102" width="9" height="20" rx="3" fill="#aa9483"/>
+  <rect x="351" y="99" width="23" height="26" rx="5" fill="#d87765"/>
+  <path d="m388 100-11 25m30-25-11 25m30-25-11 25m30-25-11 25" stroke="#eaded2" stroke-width="2"/>
+  <g stroke="#53728c" stroke-width="13" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="m279 278-21 52-28 7m48-58 24 44 30 4M283 245l32 9 34-13"/>
+  </g>
+  <path d="m272 225-14 55h42l-4-55" fill="#7397af"/>
+  <circle cx="288" cy="204" r="23" fill="#e7ba98"/>
+  <path d="M266 204c-3-31 37-42 45-12l-18-4-11 12" fill="#4c5864"/>
+  <path d="m280 210 7-3m10 3 6 3" stroke="#6c4e3f" stroke-width="3" stroke-linecap="round"/>
+  <g stroke="#aa6b58" stroke-width="13" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="m493 277 19 54 27 6m-47-59-24 45-30 4M492 245l-32 9-34-13"/>
+  </g>
+  <path d="m484 225-11 55h43l-16-55" fill="#dca186"/>
+  <circle cx="488" cy="204" r="23" fill="#e7ba98"/>
+  <path d="M466 197c0-30 42-33 45-3l-25-5-7 12" fill="#4c5864"/>
+  <path d="m476 211 6-4m11 3 7 3" stroke="#6c4e3f" stroke-width="3" stroke-linecap="round"/>
+  <path d="M315 255c28-16 43 15 72 0s48-15 73 0" fill="none" stroke="#937b5e" stroke-width="7"/>
+  <path d="m387 249 4 38 8 17 8-17-4-38" fill="#e7ba70" stroke="#ab8956" stroke-width="2"/>
+  <g fill="#fff" stroke="#d7cabf" stroke-width="2">
+    <rect x="81" y="143" width="162" height="56" rx="17"/><rect x="557" y="143" width="162" height="56" rx="17"/>
+  </g>
+  <g font-family="system-ui,PingFang SC,sans-serif" font-size="22" fill="#655d57" text-anchor="middle">
+    <text x="162" y="179">再想想？</text><text x="638" y="179">要不算了？</text>
+  </g>
+  <path d="m241 181 27 12m289-12-28 12" stroke="#d7cabf" stroke-width="2"/>
+</svg>

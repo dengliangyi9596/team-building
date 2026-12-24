@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500">
+  <rect width="800" height="500" rx="24" fill="#f8f3e9"/>
+  <path d="M403 31c-51 103 48 143-7 234s-23 140 12 235" stroke="#e3d3b9" stroke-width="124" fill="none"/>
+  <path d="M407 42c-51 103 48 143-7 234s-23 140 12 225" stroke="#fff7e8" stroke-width="3" fill="none" stroke-dasharray="14 16"/>
+  <g transform="translate(364 139)">
+    <path d="m-31 78 9-51h43l11 51" fill="#a57851" stroke="#8b6244" stroke-width="4"/>
+    <circle cx="-25" cy="69" r="19" fill="#6b594a"/><circle cx="27" cy="69" r="19" fill="#6b594a"/>
+    <circle cx="-25" cy="69" r="8" fill="#c5aa89"/><circle cx="27" cy="69" r="8" fill="#c5aa89"/>
+    <path d="m-20 26 9-38h24l11 38" stroke="#8b6244" stroke-width="5" fill="none"/>
+    <path d="M-18 0v-49l7-29 12-5 18 10 7 34L18 0" fill="#b8926f" stroke="#8b6244" stroke-width="3"/>
+    <path d="m-6-78-6-18 17 11m6 3 8-17 2 29" fill="#b8926f" stroke="#8b6244" stroke-width="3"/>
+    <path d="M-18-49 26-39M-4-65h8" stroke="#71543d" stroke-width="3" stroke-linecap="round"/>
+    <path d="m-10-1-4 21m28-21 4 21" stroke="#8b6244" stroke-width="6" stroke-linecap="round"/>
+  </g>
+  <path d="m359 263-17-24m56 14-3-29m-55 56-18-11" stroke="#b99e77" stroke-width="5" stroke-linecap="round"/>
+  <path d="M564 186V61m-17 23 17-23 17 23" fill="none" stroke="#a47a53" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="564" y="42" text-anchor="middle" font-family="system-ui,PingFang SC,sans-serif" font-size="36" fill="#7c644b">北</text>
+  <path d="M184 235v171" stroke="#927452" stroke-width="8" stroke-linecap="round"/>
+  <path d="M95 250h177l26 42-26 42H95Z" fill="#d7aa70" stroke="#a37e51" stroke-width="3"/>
+  <text x="186" y="282" text-anchor="middle" font-family="system-ui,PingFang SC,sans-serif" font-size="32" fill="#614e3a">目的地</text>
+  <text x="186" y="320" text-anchor="middle" font-family="system-ui,PingFang SC,sans-serif" font-size="32" fill="#614e3a">在南方</text>
+  <path d="M185 341v50m-13-16 13 16 13-16" stroke="#a47a53" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="#b0bc8a"><ellipse cx="82" cy="135" rx="25" ry="13" transform="rotate(-25 82 135)"/><ellipse cx="716" cy="364" rx="27" ry="14" transform="rotate(-25 716 364)"/></g>
+</svg>

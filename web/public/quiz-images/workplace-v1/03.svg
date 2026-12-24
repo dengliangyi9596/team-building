@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500">
+  <rect width="800" height="500" rx="24" fill="#f4f2f8"/>
+  <rect x="107" y="33" width="586" height="434" rx="28" fill="#fff" stroke="#d9d3e3" stroke-width="3"/>
+  <path d="M109 100h582" stroke="#e9e4ef" stroke-width="2"/>
+  <circle cx="143" cy="67" r="7" fill="#dda98d"/><circle cx="165" cy="67" r="7" fill="#dfcb8a"/><circle cx="187" cy="67" r="7" fill="#a9bfad"/>
+  <path d="M591 65h51" stroke="#c9c3d2" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="158" cy="156" r="22" fill="#e0d6e9"/>
+  <path d="M148 165v-12m11 12v-18m10 18v-8" stroke="#9c89ae" stroke-width="4"/>
+  <path d="M210 126h339a15 15 0 0 1 15 15v62a15 15 0 0 1-15 15H210a15 15 0 0 1-15-15v-48l-10-11 10-2v-1a15 15 0 0 1 15-15" fill="#f0edf5"/>
+  <text x="218" y="183" font-family="system-ui,PingFang SC,sans-serif" font-size="36" fill="#4f485a">方案什么时候交？</text>
+  <text x="489" y="252" font-family="system-ui,PingFang SC,sans-serif" font-size="32" fill="#746580">已读</text>
+  <circle cx="642" cy="300" r="22" fill="#e5c59f"/>
+  <path d="M246 267h340a15 15 0 0 1 15 15v62a15 15 0 0 1-15 15H246a15 15 0 0 1-15-15v-62a15 15 0 0 1 15-15m355 21 14 11-14 4" fill="#e6edda"/>
+  <text x="253" y="326" font-family="system-ui,PingFang SC,sans-serif" font-size="36" fill="#4d6145">晚霞真好看。</text>
+  <text x="181" y="404" font-family="system-ui,PingFang SC,sans-serif" font-size="48" fill="#b5a6c4">？</text>
+  <path d="M313 409h226" stroke="#eae4ee" stroke-width="9" stroke-linecap="round"/>
+</svg>

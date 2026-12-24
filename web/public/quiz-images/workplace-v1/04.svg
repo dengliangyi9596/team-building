@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500">
+  <rect width="800" height="500" rx="24" fill="#f1f6f1"/>
+  <ellipse cx="408" cy="431" rx="288" ry="17" fill="#dce8dc"/>
+  <rect x="81" y="333" width="635" height="17" rx="6" fill="#ac927b"/>
+  <path d="M117 350v79m562-79v79" stroke="#927e6c" stroke-width="10"/>
+  <rect x="165" y="262" width="125" height="71" rx="6" fill="#cad3ce" stroke="#879b8e" stroke-width="3"/>
+  <path d="M314 332v-82c0-48 64-48 64 0v82" fill="#91a79b"/>
+  <circle cx="346" cy="208" r="31" fill="#e6bfa1"/>
+  <path d="M316 205c-7-42 54-54 60-7l-29-7-16 16" fill="#57695e"/>
+  <path d="m331 218 10 1m10 0 10-1m-23 18 15-2" stroke="#7e5f4c" stroke-width="3" stroke-linecap="round"/>
+  <path d="M497 332v-86c0-47 69-47 69 0v86" fill="#dba488"/>
+  <circle cx="533" cy="205" r="31" fill="#e6bfa1"/>
+  <path d="M502 203c-2-47 62-49 64 1l-17-14-31 4" fill="#57695e"/>
+  <path d="m518 212 8-3m15 0 8 3m-24 13c4 5 10 5 14 0" stroke="#7e5f4c" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <path d="m506 267-39-15-39 13" stroke="#e6bfa1" stroke-width="14" fill="none" stroke-linecap="round"/>
+  <rect x="410" y="286" width="56" height="32" rx="7" fill="#fff" stroke="#79967f" stroke-width="3"/>
+  <rect x="417" y="293" width="11" height="18" rx="2" fill="#b7cf9e"/><rect x="432" y="293" width="11" height="18" rx="2" fill="#b7cf9e"/><rect x="447" y="293" width="11" height="18" rx="2" fill="#b7cf9e"/>
+  <path d="M466 297h6v10h-6" fill="#79967f"/>
+  <path d="M428 178c-45-27-51-47-35-61 12-12 28-5 35 5 8-11 25-17 36-5 16 16 7 36-36 61" fill="#d98c79"/>
+  <path d="M428 180v37l15 16v44" stroke="#91b197" stroke-width="4" fill="none" stroke-dasharray="7 5"/>
+  <rect x="159" y="65" width="163" height="99" rx="18" fill="#fff" stroke="#c5d8c8" stroke-width="2"/>
+  <path d="m298 161 26 22-8-28" fill="#fff" stroke="#c5d8c8" stroke-width="2"/>
+  <text x="187" y="107" font-family="system-ui,PingFang SC,sans-serif" font-size="32" fill="#5b7560">我在听</text>
+  <text x="187" y="147" font-family="system-ui,PingFang SC,sans-serif" font-size="32" fill="#5b7560">你很棒</text>
+  <path d="M565 100c32 1 52 21 52 49m-52-27c18 0 29 11 29 27" stroke="#a4c2a6" stroke-width="5" fill="none" stroke-linecap="round"/>
+</svg>

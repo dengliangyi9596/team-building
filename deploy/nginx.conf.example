@@ -1,0 +1,64 @@
+# Merge into the existing Nginx configuration; do not replace nginx.conf.
+# This file belongs in the http context (for example an included conf.d file).
+# Replace domain, certificate paths and upstream port before enabling.
+# server_name must match the hostname in the application's PUBLIC_ORIGIN.
+# Assumes Nginx runs directly on the same host as Docker.
+
+map $http_upgrade $team_games_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    server_name games.example.com;
+
+    return 301 https://games.example.com$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name games.example.com;
+
+    ssl_certificate     /etc/nginx/ssl/games.example.com/fullchain.pem;
+    ssl_certificate_key /etc/nginx/ssl/games.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    client_max_body_size 3m;
+    add_header Permissions-Policy 'accelerometer=(self), gyroscope=(self), magnetometer=()' always;
+
+    # Apply the organization's other TLS/security headers here as required.
+    # If adding location-level add_header directives, preserve the policy above.
+    # No proxy caching; return application errors without a gateway error page.
+    proxy_cache off;
+    proxy_intercept_errors off;
+
+    # Socket.IO uses both HTTP polling and WebSocket on this path.
+    location /socket.io/ {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        # Single trusted proxy: overwrite client-supplied forwarding headers.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $team_games_connection_upgrade;
+        proxy_read_timeout 75s;
+        proxy_send_timeout 75s;
+        proxy_buffering off;
+    }
+
+    # The app serves the frontend, /api/ and its own SPA fallback.
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_read_timeout 75s;
+        proxy_send_timeout 75s;
+    }
+}
