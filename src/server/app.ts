@@ -11,7 +11,10 @@ import QRCode from 'qrcode';
 import { Engine } from './engine.js';
 import { Store, type DatabaseConfig } from './store.js';
 import { assertMigrated } from './migrations.js';
-import { AppError, check, cookieHash, digest, playerCookie, playerSession, requireStaff, screenCookie, staffSession, token, verifyPassword } from './security.js';
+import {
+  AppError, check, cookieValue, digest, playerCookie, playerSession, requireStaff,
+  screenCookie, screenSession, signScreenSession, signStaffSession, staffSession, token, verifyPassword,
+} from './security.js';
 import { CARD_STAGES, SCORE_PER_ANSWER } from '../shared/types.js';
 import { normalizeQuizAnswer } from '../shared/quiz.js';
 import { isBuiltInQuizImage } from '../shared/quiz-packs.js';
@@ -93,12 +96,12 @@ export async function createApplication(options: AppOptions) {
     // Run password verification even for nonexistent users without exposing account existence.
     const ok = verifyPassword(password, staff?.password ?? `00000000000000000000000000000000:${'0'.repeat(128)}`);
     check(staff && ok, '账号或密码不正确', 401);
-    const raw = token();
-    await store.run('INSERT INTO staff_sessions VALUES(?,?,?)', digest(raw), staff.id, Date.now() + 12 * 60 * 60_000);
+    const raw = signStaffSession(staff.id, Number(staff.session_version), Date.now() + 12 * 60 * 60_000);
     res.cookie('tg_staff', raw, { ...cookieOptions, maxAge: 12 * 60 * 60_000 }).json({ username: staff.username, role: staff.role });
   });
   app.post('/api/logout', async (req, res) => {
-    await store.run('DELETE FROM staff_sessions WHERE hash=?', cookieHash(req, 'tg_staff'));
+    const staff = await staffSession(store, req);
+    if (staff) await store.run('UPDATE staff SET session_version=session_version+1 WHERE id=?', staff.id);
     res.clearCookie('tg_staff', cookieOptions).json({ ok: true });
   });
   app.get('/api/activities', async (req, res) => {
@@ -114,7 +117,7 @@ export async function createApplication(options: AppOptions) {
   app.get('/api/join/:code', async (req, res) => {
     const a = await store.get('SELECT * FROM activities WHERE code=?', req.params.code);
     check(a, '活动不存在', 404);
-    const p = await playerSession(store, a.id, cookieHash(req, playerCookie(a.id)), engine.now(), true);
+    const p = await playerSession(store, a.id, cookieValue(req, playerCookie(a.id)), engine.now(), true);
     res.json({ id: a.id, code: a.code, name: a.name, theme: a.theme, rehearsal: !!a.rehearsal,
       joinOpen: !!a.join_open, ended: !!a.ended, hasCredential: !!p });
   });
@@ -125,13 +128,14 @@ export async function createApplication(options: AppOptions) {
     }).parse(req.body);
     const a = await store.get('SELECT id FROM activities WHERE code=?', req.params.code);
     check(a, '活动不存在', 404);
-    const result = await engine.claim(String(req.params.code), data.employeeNo, data.nickname, data.avatar, cookieHash(req, playerCookie(a.id)));
+    const result = await engine.claim(String(req.params.code), data.employeeNo, data.nickname, data.avatar,
+      cookieValue(req, playerCookie(a.id)));
     res.cookie(playerCookie(a.id), result.credential, cookieOptions).json({ activityId: a.id });
   });
   async function canRead(req: express.Request, id: string) {
     const staff = await staffSession(store, req);
-    const player = await playerSession(store, id, cookieHash(req, playerCookie(id)), engine.now(), true);
-    const screen = await store.get('SELECT hash FROM screen_sessions WHERE hash=? AND activity_id=? AND expires>?', cookieHash(req, screenCookie(id)), id, engine.now());
+    const player = await playerSession(store, id, cookieValue(req, playerCookie(id)), engine.now(), true);
+    const screen = await screenSession(store, id, cookieValue(req, screenCookie(id)), engine.now());
     check(staff || player || screen, '请先加入活动、登录或取得大屏访问权限', 401);
     return { staff, player, screen };
   }
@@ -174,9 +178,8 @@ export async function createApplication(options: AppOptions) {
     await requireStaff(store, req);
     const id = uuid.parse(req.params.id);
     const rows = await store.all(`SELECT p.id,p.employee_no AS employeeNo,p.employee_name AS name,p.nickname,p.short_id AS shortId,
-      p.issued,p.version,p.admitted_at AS admittedAt,COALESCE(r.ready,0) AS ready,r.mode,r.rtt
-      FROM participants p LEFT JOIN readiness r ON r.participant_id=p.id AND r.activity_id=p.activity_id
-      WHERE p.activity_id=? ORDER BY p.short_id`, id);
+      p.issued,p.version,p.admitted_at AS admittedAt,p.ready,p.input_mode AS mode,p.rtt
+      FROM participants p WHERE p.activity_id=? ORDER BY p.short_id`, id);
     res.json(rows.map(p => ({ ...p, online: [...engine.pages.values()].some(page => page.participantId === p.id) })));
   });
   app.post('/api/activities/:id/roster', async (req, res) => {
@@ -241,7 +244,7 @@ export async function createApplication(options: AppOptions) {
     const { pageId } = z.object({ pageId: pageIdSchema }).parse(req.body);
     await store.transaction(async () => {
       await engine.requireHost(id, staff, pageId);
-      await store.run('DELETE FROM host_locks WHERE activity_id=?', id);
+      await store.run(`UPDATE activities SET host_session_hash=NULL,host_page_id=NULL,host_owner=NULL,host_expires=0 WHERE id=?`, id);
       await engine.audit(id, staff.username, 'host-release', {});
     });
     res.json({ released: true });
@@ -261,10 +264,11 @@ export async function createApplication(options: AppOptions) {
   });
   app.post('/api/activities/:id/prizes/:prizeId/claim', async (req, res) => {
     const staff = await requireStaff(store, req, true), id = uuid.parse(req.params.id), prizeId = uuid.parse(req.params.prizeId);
-    const prize = await store.get('SELECT * FROM prizes WHERE id=? AND activity_id=?', prizeId, id);
-    check(prize, '领奖记录不存在', 404);
+    const participant = await store.get('SELECT id FROM participants WHERE activity_id=? AND prize_id=?', id, prizeId);
+    check(participant, '领奖记录不存在', 404);
     await store.transaction(async () => {
-      await store.run('UPDATE prizes SET claimed_at=COALESCE(claimed_at,?) WHERE id=?', engine.now(), prizeId);
+      await store.run('UPDATE participants SET prize_claimed_at=COALESCE(prize_claimed_at,?) WHERE id=? AND activity_id=? AND prize_id=?',
+        engine.now(), participant.id, id, prizeId);
       await engine.audit(id, staff.username, 'prize-claim', { prizeId });
       await engine.touch(id);
     });
@@ -275,7 +279,6 @@ export async function createApplication(options: AppOptions) {
     await engine.activity(id);
     await store.transaction(async () => {
       await store.run('UPDATE activities SET screen_hash=? WHERE id=?', digest(key), id);
-      await store.run('DELETE FROM screen_sessions WHERE activity_id=?', id);
       await engine.audit(id, staff.username, 'screen-key-rotate', {});
     });
     res.json({ url: `${origin}/screen/${id}#access=${key}` });
@@ -284,8 +287,7 @@ export async function createApplication(options: AppOptions) {
     const id = uuid.parse(req.params.id), a = await engine.activity(id);
     const { key } = z.object({ key: z.string().min(20).max(100) }).parse(req.body);
     check(a.screen_hash && a.screen_hash === digest(key), '大屏访问凭据无效', 403);
-    const session = token();
-    await store.run('INSERT INTO screen_sessions VALUES(?,?,?)', digest(session), id, engine.now() + 24 * 60 * 60_000);
+    const session = signScreenSession(id, a.screen_hash, engine.now() + 24 * 60 * 60_000);
     res.cookie(screenCookie(id), session, cookieOptions).json({ ok: true });
   });
   app.get('/api/activities/:id/qr', async (req, res) => {
@@ -310,9 +312,9 @@ export async function createApplication(options: AppOptions) {
     const matches = await store.all('SELECT * FROM matches WHERE activity_id=? ORDER BY created_at', id);
     for (const m of matches) for (const ranking of await engine.rankings(m)) {
       const p = await store.get('SELECT * FROM participants WHERE id=?', ranking.participantId);
-      const prize = await store.get('SELECT * FROM prizes WHERE activity_id=? AND participant_id=?', id, p.id);
       rows.push([p.employee_no, p.employee_name, p.nickname, p.short_id, engine.title(m), ranking.score, ranking.correct,
-        (ranking.timeMs / 1000).toFixed(1), ranking.receiveSeq, ranking.eligible ? '是' : '否', prize?.tier ?? '', prize?.claimed_at ? '是' : '否']);
+        (ranking.timeMs / 1000).toFixed(1), ranking.receiveSeq, ranking.eligible ? '是' : '否',
+        p.prize_tier ?? '', p.prize_claimed_at ? '是' : '否']);
     }
     res.setHeader('Content-Disposition', 'attachment; filename="results.csv"');
     res.type('text/csv; charset=utf-8').send('\uFEFF' + rows.map(row => row.map(cell).join(',')).join('\r\n'));
@@ -320,15 +322,30 @@ export async function createApplication(options: AppOptions) {
   app.get('/api/activities/:id/records', async (req, res) => {
     await requireStaff(store, req, true);
     const id = uuid.parse(req.params.id), a = await engine.activity(id);
+    const matches = await store.all('SELECT * FROM matches WHERE activity_id=?', id);
+    const rounds = await store.all('SELECT r.* FROM rounds r JOIN matches m ON m.id=r.match_id WHERE m.activity_id=?', id);
+    const submissions = await store.all(`SELECT x.round_id,x.participant_id,x.kind,x.item_index,x.choice,x.answer,x.normalized,
+      x.relative_ms,x.seq,x.received_at FROM submissions x JOIN rounds r ON r.id=x.round_id
+      JOIN matches m ON m.id=r.match_id WHERE m.activity_id=?`, id);
     // Private, authenticated download: contains unrevealed answers, never sent to player or screen.
     res.attachment('activity-records.json').json({
       exportedAt: engine.now(), activity: { id, name: a.name, rehearsal: !!a.rehearsal },
-      matches: await store.all('SELECT * FROM matches WHERE activity_id=?', id),
-      rounds: await store.all('SELECT r.* FROM rounds r JOIN matches m ON m.id=r.match_id WHERE m.activity_id=?', id),
-      cardDecks: await store.all('SELECT d.* FROM card_decks d JOIN matches m ON m.id=d.match_id WHERE m.activity_id=?', id),
-      answers: await store.all('SELECT x.* FROM answers x JOIN rounds r ON r.id=x.round_id JOIN matches m ON m.id=r.match_id WHERE m.activity_id=?', id),
-      textAnswers: await store.all('SELECT x.* FROM text_answers x JOIN rounds r ON r.id=x.round_id JOIN matches m ON m.id=r.match_id WHERE m.activity_id=?', id),
-      actions: await store.all('SELECT x.* FROM shake_actions x JOIN rounds r ON r.id=x.round_id JOIN matches m ON m.id=r.match_id WHERE m.activity_id=?', id),
+      matches,
+      rounds,
+      cardDecks: matches.filter(m => m.deck !== null).map(m => ({
+        match_id: m.id, deck: m.deck, selections: m.selections ?? '[]',
+      })),
+      answers: submissions.filter(x => x.kind === 'choice').map(x => ({
+        round_id: x.round_id, participant_id: x.participant_id, choice: x.choice, received_at: x.received_at, seq: x.seq,
+      })),
+      textAnswers: submissions.filter(x => x.kind === 'text').map(x => ({
+        round_id: x.round_id, participant_id: x.participant_id, answer: x.answer, normalized: x.normalized,
+        received_at: x.received_at, seq: x.seq,
+      })),
+      actions: submissions.filter(x => x.kind === 'shake').map(x => ({
+        round_id: x.round_id, participant_id: x.participant_id, action_index: x.item_index,
+        relative_ms: x.relative_ms, seq: x.seq, received_at: x.received_at,
+      })),
       audit: await store.all('SELECT * FROM audit WHERE activity_id=?', id),
     });
   });
@@ -391,7 +408,7 @@ export async function createApplication(options: AppOptions) {
       const access = await canRead(requestLike(socket), activityId);
       if (role === 'player') {
         check(access.player, '请先使用工号领取凭证', 401);
-        const hash = cookieHash(requestLike(socket), playerCookie(activityId));
+        const hash = digest(cookieValue(requestLike(socket), playerCookie(activityId)));
         engine.acquirePage(hash, pageId, socket.id, access.player.id, activityId);
       }
       if (role === 'host') check(access.staff, '请先登录主持人账号', 403);
@@ -403,8 +420,9 @@ export async function createApplication(options: AppOptions) {
     const player = async () => {
       const id = socket.data.activityId;
       check(id && socket.data.role === 'player', '当前连接不是参与者操作端', 403);
-      const hash = cookieHash(requestLike(socket), playerCookie(id));
-      const p = await playerSession(store, id, hash, engine.now());
+      const raw = cookieValue(requestLike(socket), playerCookie(id));
+      const hash = digest(raw);
+      const p = await playerSession(store, id, raw, engine.now());
       check(p, '参赛凭证已失效，请联系管理员', 401);
       engine.requirePage(hash, socket.data.pageId, socket.id);
       return { id, p };

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { io, type Socket } from 'socket.io-client';
 import { createApplication } from '../src/server/app.js';
-import { digest, hashPassword, playerCookie } from '../src/server/security.js';
+import { hashPassword, playerCookie } from '../src/server/security.js';
 import { defaultConfig } from '../src/server/seeds.js';
 import { pictureQuestions } from '../src/shared/quiz.js';
 import { workplaceQuestions } from '../src/shared/quiz-packs.js';
@@ -18,8 +18,10 @@ async function setup(t: { after: (fn: () => unknown) => void }) {
   const url = `http://127.0.0.1:${port}`;
   const sockets: Socket[] = [];
   t.after(async () => { for (const socket of sockets) socket.disconnect(); await app.close(); });
-  await app.store.run('INSERT INTO staff VALUES(?,?,?,?)', randomUUID(), 'admin', hashPassword('test-only-password-123!'), 'admin');
-  await app.store.run('INSERT INTO staff VALUES(?,?,?,?)', randomUUID(), 'host', hashPassword('test-only-host-123!'), 'host');
+  await app.store.run('INSERT INTO staff(id,username,password,role) VALUES(?,?,?,?)',
+    randomUUID(), 'admin', hashPassword('test-only-password-123!'), 'admin');
+  await app.store.run('INSERT INTO staff(id,username,password,role) VALUES(?,?,?,?)',
+    randomUUID(), 'host', hashPassword('test-only-host-123!'), 'host');
   const activity = await app.engine.createActivity('集成测试活动', true);
   // Preserve the legacy choice fixture; text-input coverage configures its own questions.
   await app.store.run('UPDATE activities SET config=? WHERE id=?', JSON.stringify(defaultConfig()), activity.id);
@@ -203,7 +205,7 @@ test('看图竞速 Socket：同时答对只认一人、只切一题；HTTP 手�
   const result = await Promise.all([emit(a.socket, 'answer-text', payloadA), emit(b.socket, 'answer-text', payloadB)]);
   assert.equal(result.filter(reply => reply.ok).length, 1);
   assert.equal(result.filter(reply => reply.ok && reply.data.correct).length, 1);
-  assert.equal((await f.store.get('SELECT COUNT(*) AS n FROM text_answers WHERE round_id=?', first.id)).n, 1);
+  assert.equal((await f.store.get("SELECT COUNT(*) AS n FROM submissions WHERE round_id=? AND kind='text'", first.id)).n, 1);
   let snap = (await f.request(`/activities/${id}/snapshot`, undefined, admin.cookie)).data;
   assert.equal(snap.match.round.index, 1);
   assert.equal(snap.match.round.status, 'open');
@@ -257,6 +259,13 @@ test('权限：主持人不能清除凭证、修改题库、发大屏密钥；�
   assert.equal((await f.request(`/activities/${f.activity.id}/screen-key`, {}, login.cookie)).status, 403);
   assert.equal((await f.request('/logout', {}, login.cookie, 'POST', 'https://evil.example')).status, 403);
 });
+test('签名后台会话注销后旧 Cookie 立即失效', { timeout: 10000 }, async t => {
+  const f = await setup(t);
+  const login = await f.request('/login', { username: 'admin', password: 'test-only-password-123!' });
+  assert.equal((await f.request('/session', undefined, login.cookie)).data.username, 'admin');
+  assert.equal((await f.request('/logout', {}, login.cookie, 'POST')).status, 200);
+  assert.equal((await f.request('/session', undefined, login.cookie)).data, null);
+});
 test('真实 Socket：管理员清除后旧连接无法提交，重复清除不伤害新凭证，成绩不删除', { timeout: 10000 }, async t => {
   const f = await setup(t);
   const joined = await f.request(`/join/${f.activity.code}`, { employeeNo: '0001', nickname: '玩家', avatar: 0 });
@@ -284,7 +293,8 @@ test('真实 Socket：管理员清除后旧连接无法提交，重复清除不�
   assert.equal(rejoined.status, 200);
   assert.equal((await f.request(`/activities/${f.activity.id}/revoke`, data, admin.cookie)).status, 200);
   assert.equal((await f.request(`/join/${f.activity.code}`, undefined, rejoined.cookie)).data.hasCredential, true);
-  assert.equal((await f.store.get('SELECT choice FROM answers WHERE round_id=? AND participant_id=?', round.id, p.id)).choice, 3);
+  assert.equal((await f.store.get(`SELECT choice FROM submissions
+    WHERE round_id=? AND participant_id=? AND kind='choice' AND item_index=0`, round.id, p.id)).choice, 3);
   assert.equal((await f.engine.snapshot(f.activity.id)).counts.admitted, 1);
 });
 test('活动结束后有效原凭证可以只读查看结果，但不能继续准备或提交', { timeout: 10000 }, async t => {

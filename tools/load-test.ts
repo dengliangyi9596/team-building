@@ -57,7 +57,7 @@ try {
     }));
   }
   latency.sort((a, b) => a - b);
-  const saved = (await app.store.get('SELECT COUNT(*) AS n FROM shake_actions')).n;
+  const saved = (await app.store.get("SELECT COUNT(*) AS n FROM submissions WHERE kind='shake'")).n;
   if (saved !== count * 20) throw new Error(`Action loss: ${saved}/${count * 20}`);
   console.log(JSON.stringify({ players: count, connectionsMs: Math.round(connectedMs), acceptedActions: saved,
     ackMedianMs: Math.round(latency[Math.floor(latency.length * .5)]), ackP95Ms: Math.round(latency[Math.floor(latency.length * .95)]),

@@ -6,6 +6,7 @@ services:
     restart: unless-stopped
     environment:
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?Please configure PUBLIC_ORIGIN}
+      AUTH_SECRET: ${AUTH_SECRET:?Please configure AUTH_SECRET}
       COOKIE_SECURE: "true"
       TRUST_PROXY: "true"
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}

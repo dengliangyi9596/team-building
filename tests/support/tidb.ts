@@ -4,9 +4,8 @@ import { Store } from '../../src/server/store.js';
 
 const fixture = await createIsolatedDatabase('test');
 const clearOrder = [
-  'operations', 'shake_actions', 'text_answers', 'answers', 'readiness', 'card_decks', 'rounds',
-  'prizes', 'matches', 'quiz_images', 'screen_sessions', 'player_sessions', 'host_locks',
-  'participants', 'audit', 'activities', 'staff_sessions', 'staff',
+  'operations', 'submissions', 'rounds', 'quiz_images', 'audit', 'matches',
+  'participants', 'activities', 'staff',
 ];
 
 export async function createTestStore() {

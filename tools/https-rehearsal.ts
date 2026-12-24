@@ -211,7 +211,8 @@ try {
     }
   });
   const username = 'phone-test', password = randomBytes(18).toString('base64url');
-  await application.store.run('INSERT INTO staff VALUES(?,?,?,?)', randomUUID(), username, hashPassword(password), 'admin');
+  await application.store.run('INSERT INTO staff(id,username,password,role) VALUES(?,?,?,?)',
+    randomUUID(), username, hashPassword(password), 'admin');
   const activity = await application.engine.createActivity('手机摇一摇 · 临时独立演练', true);
   await application.engine.importRoster(activity.id, Array.from({ length: 30 }, (_, i) => ({
     employeeNo: String(i + 1).padStart(4, '0'), name: `测试同事${i + 1}`,

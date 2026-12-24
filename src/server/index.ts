@@ -9,6 +9,9 @@ const cookieSecure = process.env.COOKIE_SECURE === 'true';
 if (process.env.NODE_ENV === 'production' && (!publicOrigin.startsWith('https://') || !cookieSecure)) {
   throw new Error('Production requires PUBLIC_ORIGIN=https://... and COOKIE_SECURE=true');
 }
+if (process.env.NODE_ENV === 'production' && Buffer.byteLength(process.env.AUTH_SECRET ?? '') < 32) {
+  throw new Error('Production requires AUTH_SECRET with at least 32 bytes');
+}
 const application = await createApplication({
   database: databaseConfigFromEnv(),
   publicOrigin, cookieSecure, trustProxy: process.env.TRUST_PROXY === 'true',

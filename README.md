@@ -21,10 +21,11 @@ Vue 3 + Express + Socket.IO + TiDB 的轻量单体。三个游戏、四场独立
 需要 Node.js 22.12+（当前在 22.22.1 验证）、npm，以及可连接的 TiDB。数据库通过环境变量注入账号，不需要把密码写入源码：
 
 ```dotenv
+AUTH_SECRET=至少32字节的随机密钥
 DATABASE_URL=mysql://team_games_app:URL编码后的密码@127.0.0.1:4000/team_games?ssl=false
 ```
 
-也可分别注入 `DB_HOST`、`DB_PORT`、`DB_USER`、`DB_PASSWORD`、`DB_NAME`。生产或内网 TLS 场景设置 `DB_TLS=true` 和可选的 `DB_TLS_CA`。非空 `DB_*` 字段覆盖 `DATABASE_URL` 中的对应值。
+`AUTH_SECRET` 用于签名后台、参与者和大屏 Cookie，生产环境必须设置且不少于 32 字节；可用 `openssl rand -hex 32` 生成。也可分别注入 `DB_HOST`、`DB_PORT`、`DB_USER`、`DB_PASSWORD`、`DB_NAME`。生产或内网 TLS 场景设置 `DB_TLS=true` 和可选的 `DB_TLS_CA`。非空 `DB_*` 字段覆盖 `DATABASE_URL` 中的对应值。
 
 1. 在 TiDB 创建空数据库 `team_games`，执行 `npm ci`。
 2. 在项目根目录按 `.env.example` 配置数据库、`PUBLIC_ORIGIN=http://localhost:3000`、`COOKIE_SECURE=false`、`HOST=127.0.0.1`。
@@ -62,7 +63,7 @@ npm start
 
 ## 工号凭证规则
 
-- 管理员预导入有资格的工号（文本保存、兼容前导零），同活动内唯一。首次输入签发随机不透明凭证，保存为 HttpOnly Cookie；客户端不保存凭证明文至 URL 或 localStorage。
+- 管理员预导入有资格的工号（文本保存、兼容前导零），同活动内唯一。首次输入签发带版本号的签名凭证，保存为 HttpOnly Cookie；客户端不保存凭证明文至 URL 或 localStorage。撤销工号或轮换大屏密钥会立即使旧凭证失效。
 - 同一活动，一个浏览器已有有效凭证时恢复原身份，不再领取其他工号。同一个凭证只有一个操作页面；多个标签页不能叠加计分。
 - 工号已领取后不能靠再次输入领取另一份；刷新和短暂重连复用原凭证。
 - 清缓存、凭证过期、换浏览器和服务重启不释放工号。管理员清除后旧凭证及旧连接不能再写入，新设备可以重新领取。

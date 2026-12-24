@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { Engine, compareRankings, drawCards, normalizeEmployee, roundedTime } from '../src/server/engine.js';
-import { digest, playerSession, type Staff } from '../src/server/security.js';
+import { playerSession, type Staff } from '../src/server/security.js';
 import type { GameKind, Ranking } from '../src/shared/types.js';
 import { defaultConfig } from '../src/server/seeds.js';
 import { normalizeQuizAnswer, pictureQuestions } from '../src/shared/quiz.js';
@@ -307,7 +307,7 @@ test('10 分规则不改变已经准备的旧翻牌局，每步仍按冻结分�
 test('一个浏览器携带现有凭证不能再领取其他工号', async t => {
   const f = await fixture(); t.after(async () => await f.store.close());
   const one = await f.claim(1);
-  await assert.rejects(() => f.engine.claim(f.a.code, '0002', '另一个人', 0, digest(one.credential)), /原身份/);
+  await assert.rejects(() => f.engine.claim(f.a.code, '0002', '另一个人', 0, one.credential), /原身份/);
 });
 test('管理员清除是幂等的，不误清新凭证，保留同一参赛者与入场人数', async t => {
   const f = await fixture(); t.after(async () => await f.store.close());
@@ -315,11 +315,11 @@ test('管理员清除是幂等的，不误清新凭证，保留同一参赛者�
   const p = await f.store.get('SELECT * FROM participants WHERE id=?', old.participantId);
   const requestId = randomUUID();
   await f.engine.revoke(f.id, p.id, p.version, requestId, '手机没电', 'admin');
-  assert.equal(await playerSession(f.store, f.id, digest(old.credential), f.now), undefined);
+  assert.equal(await playerSession(f.store, f.id, old.credential, f.now), undefined);
   const next = await f.claim(1);
   assert.equal(next.participantId, old.participantId);
   await f.engine.revoke(f.id, p.id, p.version, requestId, '手机没电', 'admin');
-  assert.ok(await playerSession(f.store, f.id, digest(next.credential), f.now));
+  assert.ok(await playerSession(f.store, f.id, next.credential, f.now));
   assert.equal((await f.engine.snapshot(f.id)).counts.admitted, 1);
   await assert.rejects(() => f.engine.revoke(f.id, p.id, p.version, randomUUID(), '旧页面请求', 'admin'), /已经变化/);
 });
@@ -328,8 +328,8 @@ test('凭证过期、掉线或服务重启不会自动释放工号；TiDB 持久
   let originalOpen = true;
   t.after(async () => { if (originalOpen) await f.store.close(); });
   const old = await f.claim(1);
-  await f.store.run('UPDATE player_sessions SET expires=0');
-  assert.equal(await playerSession(f.store, f.id, digest(old.credential), f.now), undefined);
+  assert.ok(await playerSession(f.store, f.id, old.credential, f.now));
+  assert.equal(await playerSession(f.store, f.id, old.credential, f.now + 24 * 60 * 60_000 + 1), undefined);
   const code = f.a.code; await f.store.close();
   originalOpen = false;
   const store = await connectTestStore();
@@ -350,7 +350,7 @@ test('关闭加入只阻止新领取，不影响原凭证', async t => {
   const f = await fixture(); t.after(async () => await f.store.close());
   const p = await f.claim(1);
   await f.store.run('UPDATE activities SET join_open=0 WHERE id=?', f.id);
-  assert.ok(await playerSession(f.store, f.id, digest(p.credential), f.now));
+  assert.ok(await playerSession(f.store, f.id, p.credential, f.now));
   await assert.rejects(() => f.claim(2), /未开放/);
 });
 test('重复答案不改变时间与序号，实际改选重新计时；0.1 秒排序和展示一致', async t => {
@@ -474,7 +474,7 @@ test('翻牌选牌与揭晓指令幂等；倒计时只截止，不自动揭晓�
   await f.engine.command(f.id, host, f.page, requestId, revision, 'select-card', { slot: 5 });
   await f.engine.command(f.id, host, f.page, requestId, revision, 'select-card', { slot: 5 });
   const match = await f.engine.currentMatch(f.id);
-  assert.deepEqual(JSON.parse((await f.store.get('SELECT selections FROM card_decks WHERE match_id=?', match.id)).selections), [5]);
+  assert.deepEqual(JSON.parse((await f.store.get('SELECT selections FROM matches WHERE id=?', match.id)).selections), [5]);
   const card = JSON.parse((await f.engine.currentRound(match.id))!.payload).card;
   await Engine.create(f.store, () => f.now);
   assert.deepEqual(JSON.parse((await f.engine.currentRound(match.id))!.payload).card, card);
@@ -541,9 +541,11 @@ test('摇动仅在统一窗口计分，序号去重，频率与相对时间校�
   await f.jump(3500);
   const batch = [{ index: 1, relativeMs: 100 }, { index: 2, relativeMs: 300 }];
   assert.equal((await f.engine.shake(f.id, p.participantId, r.id, randomUUID(), batch)).count, 2);
-  const before = await f.store.get('SELECT COUNT(*) AS count,MAX(seq) AS seq FROM shake_actions WHERE round_id=?', r.id);
+  const before = await f.store.get(`SELECT COUNT(*) AS count,MAX(seq) AS seq FROM submissions
+    WHERE round_id=? AND kind='shake'`, r.id);
   await f.engine.shake(f.id, p.participantId, r.id, randomUUID(), batch);
-  const after = await f.store.get('SELECT COUNT(*) AS count,MAX(seq) AS seq FROM shake_actions WHERE round_id=?', r.id);
+  const after = await f.store.get(`SELECT COUNT(*) AS count,MAX(seq) AS seq FROM submissions
+    WHERE round_id=? AND kind='shake'`, r.id);
   assert.equal(after.count, before.count);
   assert.equal(after.seq, before.seq);
   await assert.rejects(() => f.engine.shake(f.id, p.participantId, r.id, randomUUID(), [{ index: 3, relativeMs: 320 }]), /频率/);
@@ -571,13 +573,13 @@ test('摇动中途清除凭证换机，不能合并原设备与新设备动作',
   assert.equal(next.participantId, p.participantId);
   await f.jump(200);
   await assert.rejects(() => f.engine.shake(f.id, next.participantId, r.id, randomUUID(), [{ index: 2, relativeMs: 600 }]), /不能续传或合并/);
-  assert.equal((await f.store.get('SELECT COUNT(*) AS n FROM shake_actions')).n, 1);
+  assert.equal((await f.store.get("SELECT COUNT(*) AS n FROM submissions WHERE kind='shake'")).n, 1);
 });
 test('TiDB 重连后名单、已领取状态和会话保持一致', async t => {
   const f = await fixture();
   let originalOpen = true;
   t.after(async () => { if (originalOpen) await f.store.close(); });
-  await f.claim(1);
+  const player = await f.claim(1);
   await f.store.close();
   originalOpen = false;
   const restored = await connectTestStore();
@@ -585,7 +587,7 @@ test('TiDB 重连后名单、已领取状态和会话保持一致', async t => {
     await restored.ping();
     assert.equal((await restored.get('SELECT COUNT(*) AS n FROM participants')).n, 30);
     assert.equal((await restored.get("SELECT issued FROM participants WHERE activity_id=? AND employee_no='0001'", f.id)).issued, 1);
-    assert.equal((await restored.get('SELECT COUNT(*) AS n FROM player_sessions')).n, 1);
+    assert.ok(await playerSession(restored, f.id, player.credential, f.now));
   } finally { await restored.close(); }
 });
 test('控场锁防止多端并发，指令幂等，旧状态版本拒绝变更', async t => {

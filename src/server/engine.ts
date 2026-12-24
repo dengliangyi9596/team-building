@@ -1,6 +1,6 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import { Store } from './store.js';
-import { check, digest, token, type Staff } from './security.js';
+import { check, digest, playerSession, signPlayerSession, token, type Staff } from './security.js';
 import { defaultConfig, progressiveConfig } from './seeds.js';
 import { normalizeQuizAnswer, pictureQuestions } from '../shared/quiz.js';
 import { CARD_COUNT, CARD_STAGES, GAME_TITLES, MATCH_PLAN, PRIZE_PLAN, SCORE_PER_ANSWER, type Card, type CardSpec, type CardStage, type GameConfig, type GameKind, type InputMode, type PublicMatch, type PublicRound, type Ranking, type Snapshot } from '../shared/types.js';
@@ -68,7 +68,7 @@ export class Engine {
         await this.audit(match.activity_id, 'system', 'server-restart', { matchId: match.id });
         await this.touch(match.activity_id);
       }
-      await this.store.run('DELETE FROM host_locks');
+      await this.store.run(`UPDATE activities SET host_session_hash=NULL,host_page_id=NULL,host_owner=NULL,host_expires=0`);
     });
   }
   async activity(id: string) {
@@ -127,27 +127,24 @@ export class Engine {
       return { imported: rows.length };
     });
   }
-  async claim(code: string, employeeNo: string, nickname: string, avatar: number, existingHash: string) {
+  async claim(code: string, employeeNo: string, nickname: string, avatar: number, existingCredential: string) {
     return this.store.transaction(async () => {
       const a = await this.store.get('SELECT * FROM activities WHERE code=?', code);
       check(a, '活动不存在', 404);
       check(a.active && !a.ended, '活动已结束或已关闭参与权限');
-      if (existingHash) {
-        const existing = await this.store.get(`SELECT p.id FROM player_sessions s JOIN participants p ON p.id=s.participant_id
-          WHERE s.hash=? AND p.activity_id=? AND s.revoked=0 AND s.version=p.version AND s.expires>?`,
-          existingHash, a.id, this.now());
+      if (existingCredential) {
+        const existing = await playerSession(this.store, a.id, existingCredential, this.now());
         check(!existing, '当前浏览器已领取本活动凭证，请继续使用原身份');
       }
       check(a.join_open, '活动暂未开放加入');
       const p = await this.store.get('SELECT * FROM participants WHERE activity_id=? AND employee_no=?', a.id, normalizeEmployee(employeeNo));
       check(p, '该工号不在本次参赛名单，请联系管理员', 403);
       check(!p.issued, '该工号已领取参赛凭证，如需重新进入请联系管理员处理');
-      const credential = token();
       const version = p.version + 1;
       const updated = await this.store.run(`UPDATE participants SET issued=1,version=?,admitted_at=COALESCE(admitted_at,?),nickname=?,avatar=?
         WHERE id=? AND issued=0 AND version=?`, version, this.now(), nickname, avatar, p.id, p.version);
       check(updated.affectedRows === 1, '该工号已领取参赛凭证，如需重新进入请联系管理员处理');
-      await this.store.run('INSERT INTO player_sessions VALUES(?,?,?,?,0)', digest(credential), p.id, version, this.now() + 24 * 60 * 60_000);
+      const credential = signPlayerSession(p.id, a.id, version, this.now() + 24 * 60 * 60_000);
       await this.audit(a.id, `participant:${p.id}`, 'credential-issued', { version });
       await this.touch(a.id);
       return { credential, activityId: a.id, participantId: p.id };
@@ -158,7 +155,6 @@ export class Engine {
       const p = await this.store.get('SELECT * FROM participants WHERE id=? AND activity_id=? FOR UPDATE', participantId, id);
       check(p, '参赛者不存在', 404);
       check(p.version === expectedVersion, '凭证状态已经变化，请刷新后核对');
-      await this.store.run('UPDATE player_sessions SET revoked=1 WHERE participant_id=?', p.id);
       await this.store.run('UPDATE participants SET issued=0,version=version+1 WHERE id=?', p.id);
       await this.audit(id, actor, 'credential-revoked', { participantId, expectedVersion, reason });
       await this.touch(id);
@@ -218,12 +214,13 @@ export class Engine {
       if (kind === 'shake') check(config.motionValidated, '摇一摇尚未完成真机校准，请管理员先确认参数');
     }
     const matchId = randomUUID();
-    await this.store.run(`INSERT INTO matches(id,activity_id,kind,slot,practice,config,created_at) VALUES(?,?,?,?,?,?,?)`,
-      matchId, id, kind, slot, +practice, JSON.stringify(config), this.now());
-    if (kind === 'cards') await this.store.run('INSERT INTO card_decks(match_id,deck,selections) VALUES(?,?,?)', matchId, JSON.stringify(shuffledDeck()), '[]');
+    await this.store.run(`INSERT INTO matches(id,activity_id,kind,slot,practice,config,created_at,deck,selections)
+      VALUES(?,?,?,?,?,?,?,?,?)`,
+      matchId, id, kind, slot, +practice, JSON.stringify(config), this.now(),
+      kind === 'cards' ? JSON.stringify(shuffledDeck()) : null, kind === 'cards' ? '[]' : null);
     await this.store.run('UPDATE activities SET current_match=? WHERE id=?', matchId, id);
     await this.createRound(await this.store.get('SELECT * FROM matches WHERE id=?', matchId), 0);
-    await this.store.run('UPDATE readiness SET ready=0 WHERE activity_id=?', id);
+    await this.store.run('UPDATE participants SET ready=0,ready_at=0 WHERE activity_id=?', id);
     return { matchId };
   }
   async createRound(match: any, ordinal: number) {
@@ -239,7 +236,7 @@ export class Engine {
       if (this.progressive(match)) {
         const cardIndex = Math.floor(ordinal / CARD_STAGES.length), stageIndex = ordinal % CARD_STAGES.length;
         check(cardIndex < CARD_COUNT, '没有更多牌');
-        const draw = await this.store.get('SELECT * FROM card_decks WHERE match_id=?', match.id);
+        const draw = await this.store.get('SELECT deck,selections FROM matches WHERE id=?', match.id);
         const selections = json<number[]>(draw.selections, []), deck = json<Card[]>(draw.deck, []);
         const card = selections[cardIndex] === undefined ? undefined : deck[selections[cardIndex]];
         check(stageIndex === 0 || card, '请先选定本张牌');
@@ -263,9 +260,8 @@ export class Engine {
     if (this.progressive(m)) check(json<any>(r.payload, {}).card, '请主持人先选定一张背面牌');
     if (!m.roster) {
       const a = await this.activity(id);
-      const roster = await this.store.all(`SELECT p.id,p.version AS credentialVersion,COALESCE(x.mode,'click') AS mode,COALESCE(x.ready,0) AS ready,
-        COALESCE(x.updated_at,0) AS ready_at FROM participants p LEFT JOIN readiness x ON x.participant_id=p.id
-        AND x.activity_id=p.activity_id WHERE p.activity_id=? AND p.admitted_at IS NOT NULL`, id);
+      const roster = await this.store.all(`SELECT id,version AS credentialVersion,input_mode AS mode,ready,ready_at
+        FROM participants WHERE activity_id=? AND admitted_at IS NOT NULL`, id);
       check(roster.length > 0, '还没有参与者入场');
       if (m.kind === 'shake') {
         check(roster.some(p => p.ready && this.now() - p.ready_at < 120_000 && (p.mode === 'motion' || a.rehearsal && p.mode === 'simulation')), '尚无完成体感准备的参与者');
@@ -305,40 +301,32 @@ export class Engine {
       check(!match || match.status === 'ready' || ['finished', 'awarded', 'void'].includes(match.status), '本轮已开始，不能更改准备状态或输入模式');
       check(mode !== 'simulation' || a.rehearsal, '正式活动不允许模拟动作', 403);
       check(rtt >= 0 && rtt <= 1000, '网络延迟过高，请检查网络并重新校时');
-      await this.store.run(`INSERT INTO readiness(activity_id,participant_id,ready,mode,rtt,updated_at) VALUES(?,?,1,?,?,?)
-        ON DUPLICATE KEY UPDATE ready=VALUES(ready),mode=VALUES(mode),rtt=VALUES(rtt),updated_at=VALUES(updated_at)`,
-        id, participantId, mode, rtt, this.now());
+      const participant = await this.store.get('SELECT id FROM participants WHERE id=? AND activity_id=?', participantId, id);
+      check(participant, '参赛者不存在', 404);
+      await this.store.run('UPDATE participants SET ready=1,input_mode=?,rtt=?,ready_at=? WHERE id=? AND activity_id=?',
+        mode, rtt, this.now(), participantId, id);
       this.store.afterCommit(() => this.onChange(id));
       return { ready: true };
     });
   }
   async acquireHost(id: string, staff: Staff, pageId: string, force = false) {
-    await this.activity(id);
     return this.store.transaction(async () => {
-      const lock = await this.store.get('SELECT * FROM host_locks WHERE activity_id=? FOR UPDATE', id);
-      const mine = lock?.session_hash === staff.hash && lock.page_id === pageId;
-      check(!lock || lock.expires < this.now() || mine || force && staff.role === 'admin', '已有主持人持有控场权，请先完成交接');
-      if (lock) {
-        await this.store.run(`UPDATE host_locks SET session_hash=?,page_id=?,owner=?,expires=? WHERE activity_id=?`,
-          staff.hash, pageId, staff.username, this.now() + 15_000, id);
-      } else {
-        try {
-          await this.store.run(`INSERT INTO host_locks(activity_id,session_hash,page_id,owner,expires) VALUES(?,?,?,?,?)`,
-            id, staff.hash, pageId, staff.username, this.now() + 15_000);
-        } catch (error) {
-          if (error && typeof error === 'object' && 'code' in error && error.code === 'ER_DUP_ENTRY') {
-            check(false, '已有主持人持有控场权，请先完成交接');
-          }
-          throw error;
-        }
-      }
+      const lock = await this.store.get(`SELECT host_session_hash,host_page_id,host_owner,host_expires
+        FROM activities WHERE id=? FOR UPDATE`, id);
+      check(lock, '活动不存在', 404);
+      const mine = lock.host_session_hash === staff.hash && lock.host_page_id === pageId;
+      check(lock.host_expires < this.now() || mine || force && staff.role === 'admin', '已有主持人持有控场权，请先完成交接');
+      await this.store.run(`UPDATE activities SET host_session_hash=?,host_page_id=?,host_owner=?,host_expires=? WHERE id=?`,
+        staff.hash, pageId, staff.username, this.now() + 15_000, id);
       if (!mine) await this.audit(id, staff.username, force ? 'host-force-transfer' : 'host-acquire', {});
       return { acquired: true };
     });
   }
   async requireHost(id: string, staff: Staff, pageId: string) {
-    const lock = await this.store.get('SELECT * FROM host_locks WHERE activity_id=? FOR UPDATE', id);
-    check(lock && lock.session_hash === staff.hash && lock.page_id === pageId && lock.expires > this.now(), '当前页面没有控场权', 403);
+    const lock = await this.store.get(`SELECT host_session_hash,host_page_id,host_expires
+      FROM activities WHERE id=? FOR UPDATE`, id);
+    check(lock && lock.host_session_hash === staff.hash && lock.host_page_id === pageId && lock.host_expires > this.now(),
+      '当前页面没有控场权', 403);
   }
   async command(id: string, staff: Staff, pageId: string, requestId: string, revision: number, action: string, args: any = {}) {
     return this.once(`host:${id}`, requestId, { action, args, revision }, async () => {
@@ -357,7 +345,7 @@ export class Engine {
         if (action === 'select-card') {
           check(this.progressive(m) && r.ordinal % CARD_STAGES.length === 0 && r.status === 'ready' &&
             ['ready', 'running'].includes(m.status), '当前步骤不能选牌');
-          const draw = await this.store.get('SELECT * FROM card_decks WHERE match_id=? FOR UPDATE', m.id);
+          const draw = await this.store.get('SELECT deck,selections FROM matches WHERE id=? FOR UPDATE', m.id);
           const selections = json<number[]>(draw.selections, []), deck = json<Card[]>(draw.deck, []);
           const cardIndex = Math.floor(r.ordinal / CARD_STAGES.length);
           check(selections.length === cardIndex, '本张牌已经选定，不能更换');
@@ -365,7 +353,7 @@ export class Engine {
           check(!selections.includes(args.slot), '这张牌已经猜过，请选择另一张');
           selections.push(args.slot);
           const spec = json<GameConfig>(m.config, defaultConfig()).cards[0];
-          await this.store.run('UPDATE card_decks SET selections=? WHERE match_id=?', JSON.stringify(selections), m.id);
+          await this.store.run('UPDATE matches SET selections=? WHERE id=?', JSON.stringify(selections), m.id);
           await this.store.run('UPDATE rounds SET payload=? WHERE id=?', JSON.stringify(stagePayload(spec, 'color', deck[args.slot])), r.id);
         } else if (action === 'open') {
           await this.openRound(id, m, r);
@@ -414,14 +402,17 @@ export class Engine {
         } else if (action === 'award') {
           check(m.status === 'finished' && !m.practice, '只有已结算的正式比赛才能颁奖');
           const prizes = PRIZE_PLAN[m.slot];
-          const awarded = new Set((await this.store.all('SELECT participant_id FROM prizes WHERE activity_id=?', id)).map(p => p.participant_id));
+          const awarded = new Set((await this.store.all('SELECT id FROM participants WHERE activity_id=? AND prize_id IS NOT NULL', id)).map(p => p.id));
           const ranked = json<Ranking[]>(m.result, []).filter(p => p.eligible && p.score > 0 && !awarded.has(p.participantId));
           check(ranked.length >= prizes.length, '有效获奖人数不足，请核查；不能把正式奖自动发给零分或无资格者');
           for (const [index, tier] of prizes.entries()) {
-            await this.store.run('INSERT INTO prizes VALUES(?,?,?,?,?,NULL)', randomUUID(), id, ranked[index].participantId, m.id, tier);
+            const updated = await this.store.run(`UPDATE participants SET prize_id=?,prize_match_id=?,prize_tier=?,prize_claimed_at=NULL
+              WHERE id=? AND activity_id=? AND prize_id IS NULL`,
+              randomUUID(), m.id, tier, ranked[index].participantId, id);
+            check(updated.affectedRows === 1, '领奖名单已经变化，请刷新后核对');
           }
           for (const [tier, cap] of [[1, 2], [2, 4], [3, 10]]) {
-            check((await this.store.get('SELECT COUNT(*) AS n FROM prizes WHERE activity_id=? AND tier=?', id, tier)).n <= cap, '奖池上限校验失败');
+            check((await this.store.get('SELECT COUNT(*) AS n FROM participants WHERE activity_id=? AND prize_tier=?', id, tier)).n <= cap, '奖池上限校验失败');
           }
           await this.store.run("UPDATE matches SET status='awarded' WHERE id=?", m.id);
         } else check(false, '未知控场操作', 400);
@@ -454,12 +445,14 @@ export class Engine {
       const payload = json<any>(r.payload, {});
       check(payload.input !== 'text', '本题请通过输入框提交名称', 400);
       check(Number.isInteger(choice) && choice >= 0 && choice < payload.options.length, '选项不合法', 400);
-      const previous = await this.store.get('SELECT * FROM answers WHERE round_id=? AND participant_id=?', roundId, participantId);
+      const previous = await this.store.get(`SELECT choice,seq,received_at FROM submissions
+        WHERE round_id=? AND participant_id=? AND kind='choice' AND item_index=0`, roundId, participantId);
       if (previous?.choice === choice) return { accepted: true, seq: previous.seq, receivedAt: previous.received_at };
       const seq = this.store.sequence(), receivedAt = this.now();
-      await this.store.run(`INSERT INTO answers(round_id,participant_id,choice,received_at,seq) VALUES(?,?,?,?,?)
-        ON DUPLICATE KEY UPDATE choice=VALUES(choice),received_at=VALUES(received_at),seq=VALUES(seq)`,
-      roundId, participantId, choice, receivedAt, seq);
+      await this.store.run(`INSERT INTO submissions(round_id,participant_id,kind,item_index,choice,seq,received_at)
+        VALUES(?,?, 'choice',0,?,?,?)
+        ON DUPLICATE KEY UPDATE choice=VALUES(choice),seq=VALUES(seq),received_at=VALUES(received_at)`,
+      roundId, participantId, choice, seq, receivedAt);
       this.store.afterCommit(() => this.onChange(id));
       return { accepted: true, seq, receivedAt };
     });
@@ -476,14 +469,16 @@ export class Engine {
       check(m.kind === 'quiz' && json<any>(r.payload, {}).input === 'text', '当前题目不接受输入答案', 400);
       const correct = (json<any>(r.payload, {}).acceptedAnswers as string[]).some(value => normalizeQuizAnswer(value) === normalized);
       const competing = !!m.practice || json<any[]>(m.roster, []).some(member => member.id === participantId);
-      const previous = await this.store.get('SELECT * FROM text_answers WHERE round_id=? AND participant_id=?', roundId, participantId);
+      const previous = await this.store.get(`SELECT answer,normalized,seq,received_at FROM submissions
+        WHERE round_id=? AND participant_id=? AND kind='text' AND item_index=0`, roundId, participantId);
       if (previous?.normalized === normalized) return {
         accepted: true, seq: previous.seq, receivedAt: previous.received_at, ...(race ? { correct, competing } : {}),
       };
       const seq = this.store.sequence(), receivedAt = this.now();
-      await this.store.run(`INSERT INTO text_answers(round_id,participant_id,answer,normalized,received_at,seq) VALUES(?,?,?,?,?,?)
+      await this.store.run(`INSERT INTO submissions(round_id,participant_id,kind,item_index,answer,normalized,seq,received_at)
+        VALUES(?,?, 'text',0,?,?,?,?)
         ON DUPLICATE KEY UPDATE answer=VALUES(answer),normalized=VALUES(normalized),received_at=VALUES(received_at),seq=VALUES(seq)`,
-      roundId, participantId, answer.trim(), normalized, receivedAt, seq);
+      roundId, participantId, answer.trim(), normalized, seq, receivedAt);
       if (race && correct && competing) await this.resolveQuizRace(id, m, r, participantId);
       else this.store.afterCommit(() => this.onChange(id));
       return { accepted: true, seq, receivedAt, ...(race ? { correct, competing } : {}) };
@@ -500,17 +495,20 @@ export class Engine {
       check(member.credentialVersion === currentVersion, '本轮设备凭证已变更，新凭证不能续传或合并本轮动作，请参加下一场');
       check(member.mode !== 'simulation' || a.rehearsal, '正式活动不接受模拟动作');
       const config = json<GameConfig>(m.config, defaultConfig());
-      let previous = await this.store.get('SELECT * FROM shake_actions WHERE round_id=? AND participant_id=? ORDER BY action_index DESC LIMIT 1', roundId, participantId);
+      let previous = await this.store.get(`SELECT item_index AS action_index,relative_ms,seq FROM submissions
+        WHERE round_id=? AND participant_id=? AND kind='shake' ORDER BY item_index DESC LIMIT 1`, roundId, participantId);
       for (const item of actions) {
         check(Number.isInteger(item.index) && Number.isInteger(item.relativeMs), '动作序号或时间不合法', 400);
-        const duplicate = await this.store.get('SELECT * FROM shake_actions WHERE round_id=? AND participant_id=? AND action_index=?', roundId, participantId, item.index);
+        const duplicate = await this.store.get(`SELECT relative_ms FROM submissions
+          WHERE round_id=? AND participant_id=? AND kind='shake' AND item_index=?`, roundId, participantId, item.index);
         if (duplicate) { check(duplicate.relative_ms === item.relativeMs, '重复动作内容不一致'); continue; }
         check(item.index === (previous?.action_index ?? 0) + 1, '动作序号不连续，请以已确认记录为准');
         check(item.relativeMs >= 0 && item.relativeMs < r.deadline - r.opened_at &&
           item.relativeMs <= this.now() - r.opened_at + 100 && item.relativeMs >= this.now() - r.opened_at - 1500, '动作时间超出本轮有效窗口');
         check(!previous || item.relativeMs - previous.relative_ms >= config.minShakeIntervalMs, '动作频率异常');
         const seq = this.store.sequence();
-        await this.store.run('INSERT INTO shake_actions VALUES(?,?,?,?,?,?)', roundId, participantId, item.index, item.relativeMs, seq, this.now());
+        await this.store.run(`INSERT INTO submissions(round_id,participant_id,kind,item_index,relative_ms,seq,received_at)
+          VALUES(?,?, 'shake',?,?,?,?)`, roundId, participantId, item.index, item.relativeMs, seq, this.now());
         previous = { action_index: item.index, relative_ms: item.relativeMs, seq };
       }
       this.store.afterCommit(() => this.onChange(id));
@@ -520,27 +518,30 @@ export class Engine {
   async rankings(m: any): Promise<Ranking[]> {
     if (m.result) return json(m.result, []);
     const roster = json<any[]>(m.roster, []), config = json<GameConfig>(m.config, defaultConfig());
-    const [participants, rounds, activity, answerRows, textAnswerRows, shakeRows, awardedRows] = await Promise.all([
+    const [participants, rounds, activity, submissionRows, awardedRows] = await Promise.all([
       this.store.all('SELECT * FROM participants WHERE activity_id=? AND admitted_at IS NOT NULL', m.activity_id),
       this.store.all('SELECT * FROM rounds WHERE match_id=?', m.id),
       this.activity(m.activity_id),
-      this.store.all(`SELECT x.round_id,x.participant_id,x.choice,x.received_at,x.seq FROM answers x
-        JOIN rounds r ON r.id=x.round_id WHERE r.match_id=? AND r.status='revealed'`, m.id),
-      this.store.all(`SELECT x.round_id,x.participant_id,x.normalized,x.received_at,x.seq FROM text_answers x
-        JOIN rounds r ON r.id=x.round_id WHERE r.match_id=? AND r.status='revealed'`, m.id),
-      this.store.all(`SELECT x.round_id,x.participant_id,x.action_index,x.relative_ms,x.seq FROM shake_actions x
-        JOIN rounds r ON r.id=x.round_id WHERE r.match_id=? ORDER BY x.round_id,x.participant_id,x.action_index DESC`, m.id),
-      this.store.all('SELECT participant_id FROM prizes WHERE activity_id=?', m.activity_id),
+      this.store.all(`SELECT x.round_id,x.participant_id,x.kind,x.item_index,x.choice,x.normalized,
+        x.relative_ms,x.seq,x.received_at FROM submissions x JOIN rounds r ON r.id=x.round_id
+        WHERE r.match_id=? ORDER BY x.round_id,x.participant_id,x.kind,x.item_index DESC`, m.id),
+      this.store.all('SELECT id FROM participants WHERE activity_id=? AND prize_id IS NOT NULL', m.activity_id),
     ]);
     const key = (roundId: string, participantId: string) => `${roundId}:${participantId}`;
-    const answers = new Map(answerRows.map(row => [key(row.round_id, row.participant_id), row]));
-    const textAnswers = new Map(textAnswerRows.map(row => [key(row.round_id, row.participant_id), row]));
+    const revealed = new Set(rounds.filter(round => round.status === 'revealed').map(round => round.id));
+    const answers = new Map<string, any>();
+    const textAnswers = new Map<string, any>();
     const lastShakes = new Map<string, any>();
-    for (const row of shakeRows) {
+    for (const row of submissionRows) {
       const mapKey = key(row.round_id, row.participant_id);
-      if (!lastShakes.has(mapKey)) lastShakes.set(mapKey, row);
+      if (row.kind === 'shake') {
+        if (!lastShakes.has(mapKey)) lastShakes.set(mapKey, row);
+      } else if (revealed.has(row.round_id)) {
+        if (row.kind === 'choice') answers.set(mapKey, row);
+        if (row.kind === 'text') textAnswers.set(mapKey, row);
+      }
     }
-    const awarded = new Set(awardedRows.map(row => row.participant_id));
+    const awarded = new Set(awardedRows.map(row => row.id));
     const result = participants.map(p => {
       let score = 0, correct = 0, duration = 0, correctSeq = 0, anySeq = 0;
       const member = roster.find(x => x.id === p.id);
@@ -548,7 +549,7 @@ export class Engine {
         if (r.status === 'void' || r.status === 'interrupted') continue;
         if (m.kind === 'shake') {
           const last = lastShakes.get(key(r.id, p.id));
-          if (last) { score = last.action_index; duration = last.relative_ms; correctSeq = last.seq; }
+          if (last) { score = last.item_index; duration = last.relative_ms; correctSeq = last.seq; }
         } else if (r.status === 'revealed') {
           const payload = json<any>(r.payload, {});
           const text = m.kind === 'quiz' && payload.input === 'text';
@@ -577,8 +578,11 @@ export class Engine {
       const current = await this.currentMatch(id);
       check(!current || ['awarded', 'void', 'finished'].includes(current.status), '请先完成或作废当前体验轮');
       const people = await this.store.all(`SELECT p.id FROM participants p WHERE p.activity_id=? AND p.admitted_at IS NOT NULL
-        AND NOT EXISTS(SELECT 1 FROM prizes x WHERE x.activity_id=p.activity_id AND x.participant_id=p.id)`, id);
-      for (const p of people) await this.store.run('INSERT INTO prizes VALUES(?,?,?,NULL,4,NULL)', randomUUID(), id, p.id);
+        AND p.prize_id IS NULL`, id);
+      for (const p of people) {
+        await this.store.run(`UPDATE participants SET prize_id=?,prize_match_id=NULL,prize_tier=4,prize_claimed_at=NULL
+          WHERE id=? AND activity_id=? AND prize_id IS NULL`, randomUUID(), p.id, id);
+      }
       await this.store.run('UPDATE activities SET ended=1,active=0,join_open=0 WHERE id=?', id);
       await this.audit(id, actor, 'activity-finish', { consolation: people.length });
       await this.touch(id);
@@ -589,17 +593,18 @@ export class Engine {
     return this.store.readTransaction(async () => {
       const a = await this.activity(id), m = await this.currentMatch(id), config = json<GameConfig>(a.config, defaultConfig());
       const r = m && await this.currentRound(m.id), payload = r ? json<any>(r.payload, {}) : {};
-      const prizes = await this.store.all(`SELECT x.id,x.participant_id AS participantId,p.nickname,p.short_id AS shortId,
-        x.tier,x.match_id AS matchId,x.claimed_at AS claimedAt FROM prizes x JOIN participants p ON p.id=x.participant_id
-        WHERE x.activity_id=? ORDER BY x.tier,p.short_id`, id);
+      const prizes = await this.store.all(`SELECT prize_id AS id,id AS participantId,nickname,short_id AS shortId,
+        prize_tier AS tier,prize_match_id AS matchId,prize_claimed_at AS claimedAt FROM participants
+        WHERE activity_id=? AND prize_id IS NOT NULL ORDER BY prize_tier,short_id`, id);
       const roster = m ? json<any[]>(m.roster, []) : [];
       const onlineIds = new Set([...this.pages.values()].filter(p => p.activityId === id).map(p => p.participantId));
       const me = participantId ? await this.store.get('SELECT * FROM participants WHERE id=?', participantId) : undefined;
-      const ready = me ? await this.store.get('SELECT * FROM readiness WHERE activity_id=? AND participant_id=?', id, me.id) : undefined;
-      const answer = r && me ? await this.store.get('SELECT * FROM answers WHERE round_id=? AND participant_id=?', r.id, me.id) : undefined;
+      const answer = r && me ? await this.store.get(`SELECT choice FROM submissions
+        WHERE round_id=? AND participant_id=? AND kind='choice' AND item_index=0`, r.id, me.id) : undefined;
       const textQuestion = m?.kind === 'quiz' && payload.input === 'text';
       const textAnswer = r && me && textQuestion
-        ? await this.store.get('SELECT * FROM text_answers WHERE round_id=? AND participant_id=?', r.id, me.id) : undefined;
+        ? await this.store.get(`SELECT answer,normalized FROM submissions
+          WHERE round_id=? AND participant_id=? AND kind='text' AND item_index=0`, r.id, me.id) : undefined;
       const questionVisible = !textQuestion || !['ready', 'countdown'].includes(r?.status);
       let lastQuizResult: PublicMatch['lastQuizResult'];
       if (m && this.quizRace(m)) {
@@ -623,17 +628,17 @@ export class Engine {
         if (payload.card && (stageIndex > 0 || revealed)) cardProgress.color = payload.card.suit < 2 ? 'red' : 'black';
         if (payload.card && (stageIndex > 1 || revealed && stage === 'suit')) cardProgress.suit = payload.card.suit;
         if (staff && !payload.card) {
-          const draw = await this.store.get('SELECT selections FROM card_decks WHERE match_id=?', m.id);
-          const selections = json<number[]>(draw.selections, []);
+          const selections = json<number[]>(m.selections, []);
           cardProgress.availablePicks = Array.from({ length: 52 }, (_, index) => index).filter(index => !selections.includes(index));
         }
       }
       const submitted = r
-        ? (await this.store.all(`SELECT participant_id FROM ${textQuestion ? 'text_answers' : 'answers'} WHERE round_id=?`, r.id))
+        ? (await this.store.all(`SELECT participant_id FROM submissions WHERE round_id=? AND kind=?`, r.id, textQuestion ? 'text' : 'choice'))
           .filter(x => roster.some(p => p.id === x.participant_id)).length
         : 0;
       const myCount = r && me
-        ? (await this.store.get('SELECT COUNT(*) AS n FROM shake_actions WHERE round_id=? AND participant_id=?', r.id, me.id)).n : undefined;
+        ? (await this.store.get(`SELECT COUNT(*) AS n FROM submissions
+          WHERE round_id=? AND participant_id=? AND kind='shake'`, r.id, me.id)).n : undefined;
       const publicRound: PublicRound | null = r ? {
         id: r.id, index: r.ordinal, status: r.status, openedAt: r.opened_at, deadline: r.deadline,
         prompt: questionVisible ? payload.prompt : '图片将在主持人开始后显示',
@@ -652,7 +657,7 @@ export class Engine {
       const nextSlot = await this.nextSlot(id);
       const counts = await this.store.get(`SELECT
         (SELECT COUNT(*) FROM participants WHERE activity_id=? AND admitted_at IS NOT NULL) AS admitted,
-        (SELECT COUNT(*) FROM readiness WHERE activity_id=? AND ready=1) AS ready`, id, id);
+        (SELECT COUNT(*) FROM participants WHERE activity_id=? AND ready=1) AS ready`, id, id);
       const rankings = m ? await this.rankings(m) : [];
       const history = (await this.store.all('SELECT * FROM matches WHERE activity_id=? ORDER BY created_at', id))
         .map(x => ({ id: x.id, title: this.title(x), status: x.status }));
@@ -668,13 +673,12 @@ export class Engine {
           ...(this.quizRace(m) ? { quizFlow: 'first-correct' as const, ...(lastQuizResult ? { lastQuizResult } : {}) } : {}) } : null,
         history,
         prizes,
-        ...(me ? { me: { id: me.id, nickname: me.nickname, shortId: me.short_id, avatar: me.avatar, ready: !!ready?.ready,
-          mode: ready?.mode ?? 'motion', inRoster: roster.some(p => p.id === me.id), award: prizes.find(x => x.participantId === me.id) ?? null } } : {}),
+        ...(me ? { me: { id: me.id, nickname: me.nickname, shortId: me.short_id, avatar: me.avatar, ready: !!me.ready,
+          mode: me.input_mode ?? 'motion', inRoster: roster.some(p => p.id === me.id), award: prizes.find(x => x.participantId === me.id) ?? null } } : {}),
       };
       if (staff) {
-        const lock = await this.store.get('SELECT * FROM host_locks WHERE activity_id=?', id);
-        snapshot.hostLock = { mine: !!lock && lock.expires > this.now() && lock.session_hash === staff.hash && lock.page_id === pageId,
-          owner: lock?.expires > this.now() ? lock.owner : null, expiresAt: lock?.expires ?? 0 };
+        snapshot.hostLock = { mine: a.host_expires > this.now() && a.host_session_hash === staff.hash && a.host_page_id === pageId,
+          owner: a.host_expires > this.now() ? a.host_owner : null, expiresAt: a.host_expires ?? 0 };
       }
       return snapshot;
     });

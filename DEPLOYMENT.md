@@ -26,6 +26,12 @@ GRANT ALL PRIVILEGES ON team_games.* TO 'team_games_migrate'@'%';
 
 ## 3. 环境变量
 
+所有环境都必须注入不少于 32 字节的随机会话签名密钥：
+
+```dotenv
+AUTH_SECRET=使用openssl-rand-hex-32生成的随机值
+```
+
 推荐平台注入一个连接串：
 
 ```dotenv
@@ -50,6 +56,7 @@ DB_TLS=true
 
 其他运行配置：
 
+- `AUTH_SECRET`：Cookie HMAC 签名密钥；生产环境缺少或不足 32 字节时应用拒绝启动。
 - `PUBLIC_ORIGIN`：正式 HTTPS 地址，不带路径或末尾 `/`。
 - `COOKIE_SECURE=true`。
 - `TRUST_PROXY=true`。

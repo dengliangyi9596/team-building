@@ -12,6 +12,12 @@
 
 ## 2. 注入环境变量
 
+先注入不少于 32 字节的 Cookie 签名密钥：
+
+```dotenv
+AUTH_SECRET=使用openssl-rand-hex-32生成的随机值
+```
+
 推荐使用平台注入连接串：
 
 ```dotenv
